@@ -331,6 +331,101 @@ func TestSelectAccountsDisambiguatesMaskedNames(t *testing.T) {
 	}
 }
 
+func TestFetchAntigravitySupplementsGeminiFromRetrieveUserQuota(t *testing.T) {
+	now := time.Date(2026, 12, 15, 20, 0, 0, 0, time.UTC)
+	proxy := &fakeProxy{t: t,
+		files: []map[string]any{
+			{"auth_index": "ag1", "name": "ag.json", "provider": "antigravity", "email": "ohare@example.com", "project_id": "aicode-consumers"},
+		},
+		upstream: map[string]func(apiCall) (int, string){
+			"https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary": fixed(200, `{
+				"groups": [{
+					"displayName": "Claude and GPT models",
+					"buckets": [
+						{"bucketId": "3p-weekly", "displayName": "Weekly Limit Remaining", "window": "weekly", "remainingFraction": 0.99, "resetTime": "2026-12-22T19:24:42Z"},
+						{"bucketId": "3p-5h", "displayName": "Five Hour Limit Remaining", "window": "5h", "remainingFraction": 0.95, "resetTime": "2026-12-16T00:24:42Z"}
+					]
+				}]
+			}`),
+			"https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota": fixed(200, `{
+				"buckets": [
+					{"modelId": "claude-opus-5-5-high", "remainingFraction": 1, "resetTime": "2026-12-16T01:49:04Z"},
+					{"modelId": "gemini-3-flash", "remainingFraction": 0.865, "resetTime": "2026-12-16T00:11:54Z"},
+					{"modelId": "gemini-4-hydrogen-sonar", "remainingFraction": 0.90, "resetTime": "2026-12-16T00:11:54Z"},
+					{"modelId": "tab_flash_lite_preview", "remainingFraction": 1}
+				]
+			}`),
+		},
+	}
+	result, err := newProvider(t, proxy).Fetch(context.Background(), now)
+	if err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	items := itemsByID(result.Items)
+	want := map[string]struct {
+		label     string
+		window    string
+		remaining float64
+		resetAt   int64
+	}{
+		"cliproxy-antigravity-ag1-gemini-5h": {"Antigravity o***@example.com Gemini 5h", "session", 86.5, time.Date(2026, 12, 16, 0, 11, 54, 0, time.UTC).UnixMilli()},
+		"cliproxy-antigravity-ag1-3p-weekly": {"Antigravity o***@example.com Claude & GPT weekly", "weekly", 99, time.Date(2026, 12, 22, 19, 24, 42, 0, time.UTC).UnixMilli()},
+		"cliproxy-antigravity-ag1-3p-5h":     {"Antigravity o***@example.com Claude & GPT 5h", "session", 95, time.Date(2026, 12, 16, 0, 24, 42, 0, time.UTC).UnixMilli()},
+	}
+	if len(result.Items) != len(want) {
+		t.Fatalf("got %d items (%v), want %d", len(result.Items), keys(items), len(want))
+	}
+	for id, exp := range want {
+		item, ok := items[id]
+		if !ok {
+			t.Fatalf("missing item %s; got %v", id, keys(items))
+		}
+		if item.Label != exp.label || item.Window.ID != exp.window || item.Remaining != exp.remaining {
+			t.Errorf("%s = label %q window %q remaining %v; want %q %q %v", id, item.Label, item.Window.ID, item.Remaining, exp.label, exp.window, exp.remaining)
+		}
+		if item.Reset == nil || item.Reset.ResetAt != exp.resetAt {
+			t.Errorf("%s reset = %+v; want %d", id, item.Reset, exp.resetAt)
+		}
+	}
+}
+
+func TestFetchXAIUnusedUnifiedSubscriptionPeriodReportsFullRemaining(t *testing.T) {
+	now := time.Date(2026, 12, 15, 20, 46, 0, 0, time.UTC)
+	proxy := &fakeProxy{t: t,
+		files: []map[string]any{
+			{"auth_index": "sub", "name": "grok-sub.json", "provider": "xai", "email": "sub@example.com"},
+			{"auth_index": "free", "name": "grok-free.json", "provider": "xai", "email": "free@example.com"},
+		},
+		upstream: map[string]func(apiCall) (int, string){
+			"https://cli-chat-proxy.grok.com/v1/billing?format=credits": fixed(200, `{"config":{"currentPeriod":{"type":"USAGE_PERIOD_TYPE_WEEKLY","start":"2026-12-15T20:44:42Z","end":"2026-12-22T20:44:42Z"},"isUnifiedBillingUser":true}}`),
+			"https://cli-chat-proxy.grok.com/v1/billing":                fixed(200, `{"config":{"monthlyLimit":{"val":0},"used":{"val":0}}}`),
+			"https://cli-chat-proxy.grok.com/v1/user?include=subscription": func(call apiCall) (int, string) {
+				if call.AuthIndex == "sub" {
+					return 200, `{"cursorMerged":true,"subscriptionTier":"GrokPro"}`
+				}
+				return 200, `{"cursorMerged":false,"subscriptionTier":null}`
+			},
+		},
+	}
+	result, err := newProvider(t, proxy).Fetch(context.Background(), now)
+	if err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	items := itemsByID(result.Items)
+	subItem, ok := items["cliproxy-xai-sub-credits"]
+	if !ok {
+		t.Fatalf("missing subscribed grok item; got %v", keys(items))
+	}
+	wantReset := time.Date(2026, 12, 22, 20, 44, 42, 0, time.UTC).UnixMilli()
+	if subItem.Remaining != 100 || subItem.Window.ID != "weekly" || subItem.Reset == nil || subItem.Reset.ResetAt != wantReset {
+		t.Errorf("subItem = %+v; want 100%% weekly resetting at %d", subItem, wantReset)
+	}
+	freeItem, ok := items["cliproxy-xai-free-status"]
+	if !ok || freeItem.Error == nil || freeItem.Error.Message != "grok billing reported no subscription quota" {
+		t.Errorf("freeItem = %+v; want no subscription quota error", freeItem)
+	}
+}
+
 func keys(m map[string]model.QuotaItem) []string {
 	out := []string{}
 	for k := range m {

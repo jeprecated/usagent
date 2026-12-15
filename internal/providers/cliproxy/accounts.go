@@ -68,10 +68,10 @@ func (p *Provider) fetchCodex(ctx context.Context, key string, a account, now ti
 	return adopt(a, items, "chatgpt-", "ChatGPT"), nil
 }
 
-var antigravityQuotaURLs = []string{
-	"https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
-	"https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:retrieveUserQuotaSummary",
-	"https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
+var antigravityQuotaOrigins = []string{
+	"https://daily-cloudcode-pa.googleapis.com",
+	"https://daily-cloudcode-pa.sandbox.googleapis.com",
+	"https://cloudcode-pa.googleapis.com",
 }
 
 func (p *Provider) fetchAntigravity(ctx context.Context, key string, a account, now time.Time) ([]model.QuotaItem, error) {
@@ -86,14 +86,37 @@ func (p *Provider) fetchAntigravity(ctx context.Context, key string, a account, 
 		"User-Agent":    "antigravity/cli/1.0.13 (aidev_client; os_type=darwin; arch=arm64)",
 	}
 	var lastErr error
-	for _, endpoint := range antigravityQuotaURLs {
-		payload, err := p.upstreamJSON(ctx, key, a, upstreamRequest{label: "antigravity quota", method: http.MethodPost, url: endpoint, header: header, data: string(data)})
+	for _, origin := range antigravityQuotaOrigins {
+		payload, err := p.upstreamJSON(ctx, key, a, upstreamRequest{
+			label: "antigravity quota", method: http.MethodPost,
+			url: origin + "/v1internal:retrieveUserQuotaSummary", header: header, data: string(data),
+		})
 		if err != nil {
 			lastErr = err
 			continue
 		}
-		if items := antigravityItems(a, payload, now); len(items) > 0 {
+		items := antigravityItems(a, payload, now)
+		if len(items) > 0 {
+			// Some tiers (e.g. Google AI Ultra) only include the Claude & GPT
+			// group in retrieveUserQuotaSummary and report Gemini's rolling
+			// window only on retrieveUserQuota.
+			if !antigravityHasFamily(items, "gemini") {
+				if raw, err := p.upstreamJSON(ctx, key, a, upstreamRequest{
+					label: "antigravity model quota", method: http.MethodPost,
+					url: origin + "/v1internal:retrieveUserQuota", header: header, data: string(data),
+				}); err == nil {
+					items = append(antigravityModelBucketItems(a, raw, now, true), items...)
+				}
+			}
 			return items, nil
+		}
+		if raw, err := p.upstreamJSON(ctx, key, a, upstreamRequest{
+			label: "antigravity model quota", method: http.MethodPost,
+			url: origin + "/v1internal:retrieveUserQuota", header: header, data: string(data),
+		}); err == nil {
+			if fallback := antigravityModelBucketItems(a, raw, now, false); len(fallback) > 0 {
+				return fallback, nil
+			}
 		}
 		lastErr = errors.New("antigravity quota returned no buckets")
 	}
@@ -110,6 +133,9 @@ func antigravityItems(a account, payload map[string]any, now time.Time) []model.
 	for gi, g := range list(payload["groups"]) {
 		group := obj(g)
 		groupLabel := firstNonEmpty(text(field(group, "displayName", "display_name")), fmt.Sprintf("Group %d", gi+1))
+		if strings.EqualFold(groupLabel, "Claude and GPT models") {
+			groupLabel = "Claude & GPT"
+		}
 		for bi, b := range list(group["buckets"]) {
 			bucket := obj(b)
 			remaining, ok := fraction(field(bucket, "remainingFraction", "remaining_fraction"))
@@ -118,19 +144,86 @@ func antigravityItems(a account, payload map[string]any, now time.Time) []model.
 			}
 			window := strings.ToLower(text(bucket["window"]))
 			id := firstNonEmpty(text(field(bucket, "bucketId", "bucket_id")), fmt.Sprintf("%s-%s-%d", groupLabel, window, bi+1))
-			label := firstNonEmpty(text(field(bucket, "displayName", "display_name")), text(bucket["description"]), window, id)
-			if !strings.EqualFold(label, groupLabel) {
-				label = groupLabel + " " + label
-			}
 			w := windowOther
+			var winLabel string
 			switch window {
 			case "5h", "five-hour", "five_hour":
 				w = windowSession
+				winLabel = "5h"
 			case "weekly", "week":
 				w = windowWeekly
+				winLabel = "weekly"
+			default:
+				winLabel = firstNonEmpty(text(field(bucket, "displayName", "display_name")), text(bucket["description"]), window, id)
+			}
+			label := winLabel
+			if !strings.EqualFold(winLabel, groupLabel) {
+				label = groupLabel + " " + winLabel
 			}
 			items = append(items, percentItem(a, id, label, w, (1-remaining)*100, timeMs(field(bucket, "resetTime", "reset_time")), now))
 		}
+	}
+	return items
+}
+
+func antigravityHasFamily(items []model.QuotaItem, family string) bool {
+	needle := strings.ToLower(family)
+	for _, item := range items {
+		if strings.Contains(strings.ToLower(item.ID), needle) || strings.Contains(strings.ToLower(item.Label), needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func antigravityModelBucketItems(a account, payload map[string]any, now time.Time, geminiOnly bool) []model.QuotaItem {
+	if inner := obj(payload["body"]); inner != nil && payload["buckets"] == nil {
+		payload = inner
+	}
+	type familyQuota struct {
+		label     string
+		remaining float64
+		reset     *int64
+		seen      bool
+	}
+	byFamily := map[string]*familyQuota{}
+	for _, raw := range list(payload["buckets"]) {
+		bucket := obj(raw)
+		modelID := strings.ToLower(text(field(bucket, "modelId", "model_id")))
+		if modelID == "" || strings.HasPrefix(modelID, "tab_") {
+			continue
+		}
+		var family, label string
+		switch {
+		case strings.HasPrefix(modelID, "gemini-"):
+			family, label = "gemini", "Gemini"
+		case !geminiOnly && strings.HasPrefix(modelID, "claude-"):
+			family, label = "claude", "Claude"
+		default:
+			continue
+		}
+		remaining, ok := fraction(field(bucket, "remainingFraction", "remaining_fraction"))
+		if !ok {
+			continue
+		}
+		reset := timeMs(field(bucket, "resetTime", "reset_time"))
+		cur := byFamily[family]
+		if cur == nil {
+			byFamily[family] = &familyQuota{label: label, remaining: remaining, reset: reset, seen: true}
+			continue
+		}
+		if remaining < cur.remaining || (remaining == cur.remaining && reset != nil && (cur.reset == nil || *reset < *cur.reset)) {
+			cur.remaining = remaining
+			cur.reset = reset
+		}
+	}
+	items := []model.QuotaItem{}
+	for _, family := range []string{"gemini", "claude"} {
+		q := byFamily[family]
+		if q == nil || !q.seen {
+			continue
+		}
+		items = append(items, percentItem(a, family+"-5h", q.label+" 5h", windowSession, (1-q.remaining)*100, q.reset, now))
 	}
 	return items
 }
@@ -324,6 +417,7 @@ func (p *Provider) fetchXAI(ctx context.Context, key string, a account, now time
 	}
 	items := []model.QuotaItem{}
 	var firstErr error
+	var creditsCfg map[string]any
 	for _, endpoint := range []struct{ suffix, url string }{
 		{"credits", "https://cli-chat-proxy.grok.com/v1/billing?format=credits"},
 		{"billing", "https://cli-chat-proxy.grok.com/v1/billing"},
@@ -335,8 +429,27 @@ func (p *Provider) fetchXAI(ctx context.Context, key string, a account, now time
 			}
 			continue
 		}
-		if item, ok := xaiItem(a, endpoint.suffix, obj(payload["config"]), now); ok {
+		cfg := obj(payload["config"])
+		if endpoint.suffix == "credits" {
+			creditsCfg = cfg
+		}
+		if item, ok := xaiItem(a, endpoint.suffix, cfg, now); ok {
 			items = append(items, item)
+		}
+	}
+	// xAI omits creditUsagePercent (rather than sending 0) on a fresh unified
+	// billing period until usage registers. Confirm an active subscription tier
+	// so subscribed accounts report 100% remaining while unsubscribed/API-tier
+	// accounts still fail cleanly.
+	if len(items) == 0 && creditsCfg != nil {
+		if w, reset, ok := xaiUnusedCreditsWindow(creditsCfg); ok {
+			user, err := p.upstreamJSON(ctx, key, a, upstreamRequest{
+				label: "grok user", method: http.MethodGet,
+				url: "https://cli-chat-proxy.grok.com/v1/user?include=subscription", header: header,
+			})
+			if err == nil && firstNonEmpty(text(field(user, "subscriptionTier", "subscription_tier"))) != "" {
+				items = append(items, percentItem(a, "credits", "credits", w, 0, reset, now))
+			}
 		}
 	}
 	if len(items) == 0 && firstErr != nil {
@@ -348,6 +461,34 @@ func (p *Provider) fetchXAI(ctx context.Context, key string, a account, now time
 		return nil, errors.New("grok billing reported no subscription quota")
 	}
 	return items, nil
+}
+
+func xaiUnusedCreditsWindow(cfg map[string]any) (model.Window, *int64, bool) {
+	if cfg == nil {
+		return model.Window{}, nil, false
+	}
+	period := obj(field(cfg, "currentPeriod", "current_period"))
+	start := firstPresent(field(period, "start"), field(cfg, "billingPeriodStart", "billing_period_start"))
+	end := firstPresent(field(period, "end"), field(cfg, "billingPeriodEnd", "billing_period_end"))
+	reset := timeMs(end)
+	if reset == nil {
+		return model.Window{}, nil, false
+	}
+	hours := 0.0
+	if startMs := timeMs(start); startMs != nil && *reset > *startMs {
+		hours = float64(*reset-*startMs) / float64(time.Hour/time.Millisecond)
+	}
+	periodType := strings.ToLower(text(field(period, "type")))
+	w := windowForHours(hours)
+	if strings.Contains(periodType, "weekly") {
+		w = windowWeekly
+	} else if strings.Contains(periodType, "monthly") {
+		w = windowMonthly
+	}
+	if w == windowOther {
+		return model.Window{}, nil, false
+	}
+	return w, reset, true
 }
 
 // xaiItem reads either the credit-based weekly view or the monthly cents view.
