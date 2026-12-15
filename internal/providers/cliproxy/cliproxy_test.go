@@ -426,6 +426,16 @@ func TestFetchXAIUnusedUnifiedSubscriptionPeriodReportsFullRemaining(t *testing.
 	}
 }
 
+func TestSelectAccountsPrefersDisplayNameOverNoteAndMaskedEmail(t *testing.T) {
+	accounts := selectAccounts([]credential{
+		{AuthIndex: "a1", Provider: "claude", Email: "c@example.com", DisplayName: "CJ", Note: "fallback"},
+		{AuthIndex: "a2", Provider: "codex", Email: "o@example.com", Note: "OJ"},
+	})
+	if len(accounts) != 2 || accounts[0].name != "CJ" || accounts[1].name != "OJ" {
+		t.Fatalf("accounts = %+v", accounts)
+	}
+}
+
 func keys(m map[string]model.QuotaItem) []string {
 	out := []string{}
 	for k := range m {

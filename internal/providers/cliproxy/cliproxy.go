@@ -58,6 +58,7 @@ type credential struct {
 	Provider    string `json:"provider"`
 	Label       string `json:"label"`
 	Email       string `json:"email"`
+	DisplayName string `json:"display_name"`
 	Note        string `json:"note"`
 	AccountType string `json:"account_type"`
 	ProjectID   string `json:"project_id"`
@@ -183,7 +184,7 @@ func selectAccounts(files []credential) []account {
 		if c.Disabled || c.AccountType == "api_key" || strings.TrimSpace(c.AuthIndex) == "" || kinds[kind] == "" {
 			continue
 		}
-		name := strings.TrimSpace(c.Note)
+		name := firstNonEmpty(c.DisplayName, c.Note)
 		if name == "" {
 			name = maskLabel(firstNonEmpty(c.Email, c.Label, strings.TrimSuffix(c.Name, ".json")))
 		}

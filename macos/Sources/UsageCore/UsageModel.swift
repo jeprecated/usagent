@@ -277,7 +277,7 @@ public struct UsageModel {
   }
 
   static func kindCompactLabel(_ kind: String) -> String {
-    let labels = ["claude": "C", "codex": "X", "antigravity": "AG", "devin": "DV", "kimi": "K", "meta": "M", "xai": "G"]
+    let labels = ["claude": "C", "codex": "X", "antigravity": "AG", "devin": "DV", "kimi": "K", "meta": "M", "xai": "xAI"]
     if let label = labels[kind] { return label }
     return String((kind == "" ? "?" : kind).prefix(2)).uppercased()
   }
@@ -377,6 +377,19 @@ public struct UsageModel {
     return (groups[1], groups[2])
   }
 
+  static func stripSingleItemWindowSuffix(_ label: String) -> String {
+    let suffixes = [" credits", " weekly", " monthly", " daily", " 5h"]
+    let lower = label.lowercased()
+    for suffix in suffixes where lower.hasSuffix(suffix) {
+      return String(label.dropLast(suffix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    return label
+  }
+
+  static func isCustomShortName(_ name: String) -> Bool {
+    !name.isEmpty && name.count <= 8 && !name.contains("@") && !name.contains("***") && !name.contains(" ")
+  }
+
   static func commonLabelPrefix(_ items: [QuotaItem]) -> String {
     let first = Array(items[0].label ?? "")
     var prefix = first
@@ -389,7 +402,8 @@ public struct UsageModel {
     if items.count > 1, prefix != first {
       prefix = Array(prefix.prefix((prefix.lastIndex(of: " ") ?? -1) + 1))
     }
-    return String(prefix).trimmingCharacters(in: .whitespacesAndNewlines)
+    let result = String(prefix).trimmingCharacters(in: .whitespacesAndNewlines)
+    return items.count == 1 ? stripSingleItemWindowSuffix(result) : result
   }
 
   func accountGroups(_ provider: String, _ items: [QuotaItem]) -> [Account] {
@@ -426,7 +440,11 @@ public struct UsageModel {
           account.name = ""
         }
         account.label = label
-        account.shortLabel = Self.kindCompactLabel(account.kind) + (account.name != "" ? "·" + account.name.prefix(1).lowercased() : "")
+        if Self.isCustomShortName(account.name) {
+          account.shortLabel = account.name
+        } else {
+          account.shortLabel = Self.kindCompactLabel(account.kind) + (account.name != "" ? "·" + account.name.prefix(1).lowercased() : "")
+        }
       } else {
         account.title = providerLongLabel(provider)
         account.name = ""
@@ -526,18 +544,61 @@ public struct UsageModel {
     account.meters.filter { semanticWindow($0) == windowKey }
   }
 
+  func poolPrimaryItem(_ meters: [QuotaItem]) -> QuotaItem? {
+    for key in ["weekly", "monthly"] {
+      let items = meters.filter { semanticWindow($0) == key }
+      if !items.isEmpty { return worstQuotaItem(items) }
+    }
+    let others = meters.filter { semanticWindow($0) != "fableWeekly" }
+    return worstQuotaItem(others.isEmpty ? meters : others)
+  }
+
   /// The bar headline is the account's longest window: weekly, else monthly,
   /// else its worst other meter.
   func accountPrimaryItem(_ account: Account) -> QuotaItem? {
-    for key in ["weekly", "monthly"] {
-      let items = accountWindowItems(account, key)
-      if !items.isEmpty { return worstQuotaItem(items) }
-    }
-    let others = account.meters.filter { semanticWindow($0) != "fableWeekly" }
-    return worstQuotaItem(others.isEmpty ? account.meters : others)
+    poolPrimaryItem(account.meters)
+  }
+
+  static func isAntigravityGeminiItem(_ item: QuotaItem) -> Bool {
+    let id = (item.id ?? "").lowercased()
+    let label = (item.label ?? "").lowercased()
+    return id.contains("gemini") || label.contains("gemini")
   }
 
   func buildAccountSegment(_ account: Account) -> BarSegment? {
+    if account.kind == "antigravity" {
+      let geminiMeters = account.meters.filter(Self.isAntigravityGeminiItem)
+      let otherMeters = account.meters.filter { !Self.isAntigravityGeminiItem($0) }
+      if !geminiMeters.isEmpty, !otherMeters.isEmpty,
+         let normalPrimary = poolPrimaryItem(geminiMeters),
+         let otherPrimary = poolPrimaryItem(otherMeters) {
+        let normalValue = compactItemText(normalPrimary)
+        let otherValue = compactItemText(otherPrimary)
+        if normalValue != "", otherValue != "" {
+          var parts = [BarPart(text: account.shortLabel, severity: .ok, role: .label)]
+          parts.append(BarPart(text: normalValue, severity: quotaRuntimeSeverity(normalPrimary), role: .value))
+          let normalTime = settings.showBarTimes ? timeLeftText(normalPrimary) : ""
+          if normalTime != "" { parts.append(BarPart(text: normalTime, severity: .ok, role: .time)) }
+
+          parts.append(BarPart(text: "3P", severity: .ok, role: .label))
+          parts.append(BarPart(text: otherValue, severity: quotaRuntimeSeverity(otherPrimary), role: .value))
+          let otherTime = settings.showBarTimes ? timeLeftText(otherPrimary) : ""
+          if otherTime != "" { parts.append(BarPart(text: otherTime, severity: .ok, role: .time)) }
+
+          var remaining = [remainingPercentValue(normalPrimary), remainingPercentValue(otherPrimary)].compactMap { $0 }.min()
+          if semanticWindow(otherPrimary) != "session" {
+            let otherSession = worstQuotaItem(otherMeters.filter { semanticWindow($0) == "session" })
+            if let sessionPercent = remainingPercentValue(otherSession), sessionPercent <= settings.sessionBarThreshold {
+              let sessionLeft = settings.showBarTimes ? timeLeftText(otherSession) : ""
+              let text = "S " + compactItemText(otherSession) + (sessionLeft != "" ? " " + sessionLeft : "")
+              parts.append(BarPart(text: text, severity: quotaRuntimeSeverity(otherSession), role: .value))
+              remaining = min(remaining ?? sessionPercent, sessionPercent)
+            }
+          }
+          return BarSegment(provider: account.provider, kind: account.kind, parts: parts, remaining: remaining)
+        }
+      }
+    }
     let primary = accountPrimaryItem(account)
     let value = compactItemText(primary)
     if value == "" { return nil }
