@@ -389,6 +389,69 @@ func TestFetchAntigravitySupplementsGeminiFromRetrieveUserQuota(t *testing.T) {
 	}
 }
 
+func TestFetchAntigravityGeminiModelsGroupFromSummary(t *testing.T) {
+	now := time.Date(2026, 12, 16, 9, 0, 0, 0, time.UTC)
+	var sawUA string
+	proxy := &fakeProxy{t: t,
+		files: []map[string]any{
+			{"auth_index": "ag1", "name": "ag.json", "provider": "antigravity", "display_name": "AG", "project_id": "aicode-consumers"},
+		},
+		upstream: map[string]func(apiCall) (int, string){
+			"https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary": func(call apiCall) (int, string) {
+				sawUA = call.Header["User-Agent"]
+				return 200, `{
+					"groups": [
+						{
+							"displayName": "Gemini Models",
+							"buckets": [
+								{"bucketId": "gemini-weekly", "displayName": "Weekly Limit Remaining", "window": "weekly", "remainingFraction": 0.8125, "resetTime": "2026-12-22T22:36:43Z"},
+								{"bucketId": "gemini-5h", "displayName": "Five Hour Limit Remaining", "window": "5h", "remainingFraction": 0.6625, "resetTime": "2026-12-16T10:11:54Z"}
+							]
+						},
+						{
+							"displayName": "Claude and GPT models",
+							"buckets": [
+								{"bucketId": "3p-weekly", "displayName": "Weekly Limit Remaining", "window": "weekly", "remainingFraction": 1, "resetTime": "2026-12-22T19:24:42Z"},
+								{"bucketId": "3p-5h", "displayName": "Five Hour Limit Remaining", "window": "5h", "remainingFraction": 1}
+							]
+						}
+					]
+				}`
+			},
+		},
+	}
+	result, err := newProvider(t, proxy).Fetch(context.Background(), now)
+	if err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	if !strings.Contains(sawUA, "antigravity/cli/1.5.") {
+		t.Errorf("User-Agent = %q; want antigravity/cli/1.5.x", sawUA)
+	}
+	items := itemsByID(result.Items)
+	want := map[string]struct {
+		label     string
+		window    string
+		remaining float64
+	}{
+		"cliproxy-antigravity-ag1-gemini-weekly": {"Antigravity AG Gemini weekly", "weekly", 81.25},
+		"cliproxy-antigravity-ag1-gemini-5h":     {"Antigravity AG Gemini 5h", "session", 66.25},
+		"cliproxy-antigravity-ag1-3p-weekly":     {"Antigravity AG Claude & GPT weekly", "weekly", 100},
+		"cliproxy-antigravity-ag1-3p-5h":         {"Antigravity AG Claude & GPT 5h", "session", 100},
+	}
+	if len(result.Items) != len(want) {
+		t.Fatalf("got %d items (%v), want %d", len(result.Items), keys(items), len(want))
+	}
+	for id, exp := range want {
+		item, ok := items[id]
+		if !ok {
+			t.Fatalf("missing item %s; got %v", id, keys(items))
+		}
+		if item.Label != exp.label || item.Window.ID != exp.window || item.Remaining != exp.remaining {
+			t.Errorf("%s = label %q window %q remaining %v; want %q %q %v", id, item.Label, item.Window.ID, item.Remaining, exp.label, exp.window, exp.remaining)
+		}
+	}
+}
+
 func TestFetchXAIUnusedUnifiedSubscriptionPeriodReportsFullRemaining(t *testing.T) {
 	now := time.Date(2026, 12, 15, 20, 46, 0, 0, time.UTC)
 	proxy := &fakeProxy{t: t,

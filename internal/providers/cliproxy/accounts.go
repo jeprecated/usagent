@@ -83,7 +83,10 @@ func (p *Provider) fetchAntigravity(ctx context.Context, key string, a account, 
 	header := map[string]string{
 		"Authorization": "Bearer $TOKEN$",
 		"Content-Type":  "application/json",
-		"User-Agent":    "antigravity/cli/1.0.13 (aidev_client; os_type=darwin; arch=arm64)",
+		// Google's retrieveUserQuotaSummary gates the Gemini Models group
+		// (weekly + 5h buckets) on a current Antigravity CLI User-Agent;
+		// older versions like 1.0.13 only receive the Claude & GPT group.
+		"User-Agent": "antigravity/cli/1.5.31 (aidev_client; os_type=linux; arch=amd64)",
 	}
 	var lastErr error
 	for _, origin := range antigravityQuotaOrigins {
@@ -133,8 +136,11 @@ func antigravityItems(a account, payload map[string]any, now time.Time) []model.
 	for gi, g := range list(payload["groups"]) {
 		group := obj(g)
 		groupLabel := firstNonEmpty(text(field(group, "displayName", "display_name")), fmt.Sprintf("Group %d", gi+1))
-		if strings.EqualFold(groupLabel, "Claude and GPT models") {
+		switch {
+		case strings.EqualFold(groupLabel, "Claude and GPT models"):
 			groupLabel = "Claude & GPT"
+		case strings.EqualFold(groupLabel, "Gemini models"):
+			groupLabel = "Gemini"
 		}
 		for bi, b := range list(group["buckets"]) {
 			bucket := obj(b)
