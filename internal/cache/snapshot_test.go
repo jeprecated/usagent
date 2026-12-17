@@ -98,3 +98,59 @@ func TestFailureAfterPriorSuccessServesStaleCachedItems(t *testing.T) {
 		})
 	}
 }
+
+func TestStorePreservesAndClonesSubscriptionMetadata(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "snapshot.json")
+	store := NewStore(path)
+	now := time.UnixMilli(1000)
+	subEnd := int64(200000)
+	cancels := int64(210000)
+	renews := int64(300000)
+	deadline := int64(190000)
+	willRenew := false
+	store.UpsertSuccess("cliproxy", "CLIProxy", []model.QuotaItem{{
+		ID:                   "cliproxy-codex-x1-secondary",
+		Provider:             "cliproxy",
+		Label:                "Codex x1 weekly",
+		Window:               model.Window{ID: "weekly", Label: "W", Kind: "weekly"},
+		Unit:                 "percent",
+		Limit:                100,
+		Used:                 20,
+		Remaining:            80,
+		PercentUsed:          20,
+		Visible:              true,
+		SubscriptionEndsAt:   &subEnd,
+		CancelsAt:            &cancels,
+		WillRenew:            &willRenew,
+		SubscriptionRenewsAt: &renews,
+		EffectiveDeadline:    &deadline,
+	}}, now, 1000, 2000)
+	if err := store.Save(); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+
+	// Mutating returned overview pointers must not mutate store state.
+	first := store.Overview(now, []model.Provider{{ID: "cliproxy", Label: "CLIProxy", Source: "pull"}})
+	*first.QuotaItems[0].SubscriptionEndsAt = 999999
+	*first.QuotaItems[0].WillRenew = true
+
+	second := store.Overview(now, []model.Provider{{ID: "cliproxy", Label: "CLIProxy", Source: "pull"}})
+	item := second.QuotaItems[0]
+	if item.SubscriptionEndsAt == nil || *item.SubscriptionEndsAt != subEnd || item.WillRenew == nil || *item.WillRenew != false {
+		t.Fatalf("in-memory clone mutated: %+v", item)
+	}
+
+	loaded := NewStore(path)
+	if err := loaded.Load(); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	diskItem := loaded.Overview(now, []model.Provider{{ID: "cliproxy", Label: "CLIProxy", Source: "pull"}}).QuotaItems[0]
+	if diskItem.SubscriptionEndsAt == nil || *diskItem.SubscriptionEndsAt != subEnd ||
+		diskItem.CancelsAt == nil || *diskItem.CancelsAt != cancels ||
+		diskItem.WillRenew == nil || *diskItem.WillRenew != false ||
+		diskItem.SubscriptionRenewsAt == nil || *diskItem.SubscriptionRenewsAt != renews ||
+		diskItem.EffectiveDeadline == nil || *diskItem.EffectiveDeadline != deadline {
+		t.Fatalf("disk reload lost subscription metadata: %+v", diskItem)
+	}
+}

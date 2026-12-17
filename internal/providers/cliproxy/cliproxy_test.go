@@ -499,6 +499,146 @@ func TestSelectAccountsPrefersDisplayNameOverNoteAndMaskedEmail(t *testing.T) {
 	}
 }
 
+func TestFetchPropagatesSubscriptionDeadlines(t *testing.T) {
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	subEnd := time.Date(2026, 12, 19, 18, 30, 0, 0, time.UTC)
+	cancelsAt := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
+	renewsAt := time.Date(2027, 1, 15, 0, 0, 0, 0, time.UTC)
+	effective := time.Date(2026, 12, 19, 18, 30, 0, 0, time.UTC)
+	claudeDateOnly := time.Date(2026, 12, 25, 0, 0, 0, 0, time.UTC)
+
+	proxy := &fakeProxy{t: t,
+		files: []map[string]any{
+			{
+				"auth_index":             "x1",
+				"provider":               "codex",
+				"display_name":           "Cancelling",
+				"subscription_ends_at":   subEnd.Format(time.RFC3339),
+				"cancels_at":             cancelsAt.Format(time.RFC3339),
+				"will_renew":             false,
+				"subscription_renews_at": renewsAt.Format(time.RFC3339),
+				"effective_deadline":     effective.Format(time.RFC3339),
+			},
+			{
+				"auth_index":           "c1",
+				"provider":             "claude",
+				"display_name":         "DateOnly",
+				"subscription_ends_at": "2026-12-25",
+				"will_renew":           true,
+			},
+			{
+				"auth_index":   "x2",
+				"provider":     "codex",
+				"display_name": "Plain",
+			},
+			{
+				"auth_index":           "c2",
+				"provider":             "claude",
+				"display_name":         "Failing",
+				"subscription_ends_at": subEnd.Format(time.RFC3339),
+				"will_renew":           false,
+			},
+		},
+		upstream: map[string]func(apiCall) (int, string){
+			"https://chatgpt.com/backend-api/wham/usage": fixed(200, `{"rate_limit":{"primary_window":{"used_percent":10,"limit_window_seconds":18000,"reset_after_seconds":60},"secondary_window":{"used_percent":30,"limit_window_seconds":604800,"reset_after_seconds":360000}}}`),
+			"https://api.anthropic.com/api/oauth/usage": func(call apiCall) (int, string) {
+				if call.AuthIndex == "c2" {
+					return 500, `{"error":"boom"}`
+				}
+				return 200, `{"limits":[{"kind":"session","percent":20},{"kind":"weekly_all","percent":40}]}`
+			},
+		},
+	}
+
+	result, err := newProvider(t, proxy).Fetch(context.Background(), now)
+	if err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	items := itemsByID(result.Items)
+
+	// Codex cancelling account: all windows inherit every field, including willRenew=false.
+	for _, id := range []string{"cliproxy-codex-x1-primary", "cliproxy-codex-x1-secondary"} {
+		item, ok := items[id]
+		if !ok {
+			t.Fatalf("missing %s; got %v", id, keys(items))
+		}
+		if item.SubscriptionEndsAt == nil || *item.SubscriptionEndsAt != subEnd.UnixMilli() {
+			t.Errorf("%s subscriptionEndsAt = %v; want %d", id, item.SubscriptionEndsAt, subEnd.UnixMilli())
+		}
+		if item.CancelsAt == nil || *item.CancelsAt != cancelsAt.UnixMilli() {
+			t.Errorf("%s cancelsAt = %v; want %d", id, item.CancelsAt, cancelsAt.UnixMilli())
+		}
+		if item.WillRenew == nil || *item.WillRenew != false {
+			t.Errorf("%s willRenew = %v; want false", id, item.WillRenew)
+		}
+		if item.SubscriptionRenewsAt == nil || *item.SubscriptionRenewsAt != renewsAt.UnixMilli() {
+			t.Errorf("%s subscriptionRenewsAt = %v; want %d", id, item.SubscriptionRenewsAt, renewsAt.UnixMilli())
+		}
+		if item.EffectiveDeadline == nil || *item.EffectiveDeadline != effective.UnixMilli() {
+			t.Errorf("%s effectiveDeadline = %v; want %d", id, item.EffectiveDeadline, effective.UnixMilli())
+		}
+		raw, err := json.Marshal(item)
+		if err != nil {
+			t.Fatalf("marshal %s: %v", id, err)
+		}
+		var obj map[string]any
+		if err := json.Unmarshal(raw, &obj); err != nil {
+			t.Fatalf("unmarshal %s: %v", id, err)
+		}
+		if v, ok := obj["willRenew"]; !ok || v != false {
+			t.Errorf("%s JSON willRenew = %#v (present=%v); want false", id, v, ok)
+		}
+		for _, field := range []string{"subscriptionEndsAt", "cancelsAt", "subscriptionRenewsAt", "effectiveDeadline"} {
+			if _, ok := obj[field]; !ok {
+				t.Errorf("%s JSON missing %s: %s", id, field, string(raw))
+			}
+		}
+	}
+
+	// Claude account with date-only subscription_ends_at and will_renew=true omits absent fields.
+	cItem, ok := items["cliproxy-claude-c1-oauth-weekly-all"]
+	if !ok {
+		t.Fatalf("missing claude item; got %v", keys(items))
+	}
+	if cItem.SubscriptionEndsAt == nil || *cItem.SubscriptionEndsAt != claudeDateOnly.UnixMilli() {
+		t.Errorf("claude subscriptionEndsAt = %v; want %d", cItem.SubscriptionEndsAt, claudeDateOnly.UnixMilli())
+	}
+	if cItem.WillRenew == nil || *cItem.WillRenew != true {
+		t.Errorf("claude willRenew = %v; want true", cItem.WillRenew)
+	}
+	if cItem.CancelsAt != nil || cItem.SubscriptionRenewsAt != nil || cItem.EffectiveDeadline != nil {
+		t.Errorf("claude unexpected optional fields: %+v", cItem)
+	}
+
+	// Plain account without subscription fields omits all five JSON keys.
+	plain, ok := items["cliproxy-codex-x2-secondary"]
+	if !ok {
+		t.Fatalf("missing plain codex item; got %v", keys(items))
+	}
+	rawPlain, err := json.Marshal(plain)
+	if err != nil {
+		t.Fatalf("marshal plain: %v", err)
+	}
+	var plainObj map[string]any
+	if err := json.Unmarshal(rawPlain, &plainObj); err != nil {
+		t.Fatalf("unmarshal plain: %v", err)
+	}
+	for _, field := range []string{"subscriptionEndsAt", "cancelsAt", "willRenew", "subscriptionRenewsAt", "effectiveDeadline"} {
+		if _, exists := plainObj[field]; exists {
+			t.Errorf("plain item JSON should omit %s: %s", field, string(rawPlain))
+		}
+	}
+
+	// Failing account error row still carries subscription metadata.
+	failed, ok := items["cliproxy-claude-c2-status"]
+	if !ok || failed.Error == nil {
+		t.Fatalf("missing failed status item: %+v", failed)
+	}
+	if failed.SubscriptionEndsAt == nil || *failed.SubscriptionEndsAt != subEnd.UnixMilli() || failed.WillRenew == nil || *failed.WillRenew != false {
+		t.Errorf("failed item lost subscription metadata: %+v", failed)
+	}
+}
+
 func keys(m map[string]model.QuotaItem) []string {
 	out := []string{}
 	for k := range m {

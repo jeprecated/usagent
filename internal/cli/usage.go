@@ -319,6 +319,13 @@ func FormatUsageWithColor(usage model.Usage, color bool) string {
 					seenErrors[message] = true
 				}
 			}
+			if note := subscriptionStatusNote(item, usage.GeneratedAt); note != "" {
+				if status == "" {
+					status = note
+				} else {
+					status += " · " + note
+				}
+			}
 			percent, hasPercent := itemRemainingPercent(item)
 			row := usageRow{quota: usageQuotaLabel(provider.Label, item), window: defaultString(item.Window.Label, "-"), remaining: formatRemaining(item), status: status, percent: percent, hasPercent: hasPercent}
 			if i == 0 {
@@ -462,6 +469,39 @@ func staleAge(item model.QuotaItem, now int64) string {
 		return fmt.Sprintf("%dm", secs/60)
 	default:
 		return "<1m"
+	}
+}
+
+func subscriptionStatusNote(item model.QuotaItem, now int64) string {
+	var endMs int64
+	switch {
+	case item.SubscriptionEndsAt != nil && *item.SubscriptionEndsAt > 0:
+		endMs = *item.SubscriptionEndsAt
+	case item.CancelsAt != nil && *item.CancelsAt > 0:
+		endMs = *item.CancelsAt
+	default:
+		return ""
+	}
+	if now <= 0 {
+		return "ends " + time.UnixMilli(endMs).UTC().Format("2006-01-02")
+	}
+	diff := endMs - now
+	if diff < -int64((24*time.Hour)/time.Millisecond) {
+		return ""
+	}
+	if diff <= 0 {
+		return "ends today"
+	}
+	secs := diff / 1000
+	switch {
+	case secs >= 86400:
+		return fmt.Sprintf("ends in %dd", secs/86400)
+	case secs >= 3600:
+		return fmt.Sprintf("ends in %dh", secs/3600)
+	case secs >= 60:
+		return fmt.Sprintf("ends in %dm", secs/60)
+	default:
+		return "ends in <1m"
 	}
 }
 

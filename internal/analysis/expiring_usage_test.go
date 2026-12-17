@@ -240,6 +240,69 @@ func TestExpiringUsageIndependentWindowsStayIndependentlyScored(t *testing.T) {
 	}
 }
 
+func TestExpiringUsageHonorsEarlierSubscriptionDeadline(t *testing.T) {
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	item := quotaItemWithWindow("cliproxy", "cliproxy-codex-x1-secondary", "Codex x1 weekly", "weekly", "W", "weekly", 20, 80, now.Add(6*24*time.Hour))
+	subEnd := now.Add(12 * time.Hour).UnixMilli()
+	item.SubscriptionEndsAt = &subEnd
+
+	res := ExpiringUsage(model.Usage{QuotaItems: []model.QuotaItem{item}}, ExpiringUsageOptions{Now: now, Within: 24 * time.Hour})
+	if len(res.Opportunities) != 1 {
+		t.Fatalf("expected subscription deadline within 24h to surface opportunity, got %+v", res.Opportunities)
+	}
+	op := res.Opportunities[0]
+	if op.ResetAt != subEnd || op.SubscriptionEndsAt == nil || *op.SubscriptionEndsAt != subEnd {
+		t.Fatalf("expected effective reset and subscriptionEndsAt=%d, got %+v", subEnd, op)
+	}
+	if op.TimeRemainingMs != int64((12*time.Hour)/time.Millisecond) {
+		t.Fatalf("timeRemainingMs=%d want 12h", op.TimeRemainingMs)
+	}
+	// Elapsed is 1 day (24h) out of 7d; used=20 in 24h => 10 expected natural use over remaining 12h, 70 wasted.
+	if op.EstimatedNaturalUseBeforeReset != 10 || op.EstimatedWastedAmount != 70 {
+		t.Fatalf("expected natural=10 wasted=70 from true window elapsed, got %+v", op)
+	}
+	if !contains(op.Reasons, "subscription ends before quota window reset") {
+		t.Fatalf("missing subscription deadline reason: %+v", op.Reasons)
+	}
+}
+
+func TestExpiringUsageIgnoresStaleSubscriptionDeadline(t *testing.T) {
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	resetAt := now.Add(12 * time.Hour)
+	item := quotaItemWithWindow("cliproxy", "cliproxy-codex-x1-secondary", "Codex x1 weekly", "weekly", "W", "weekly", 20, 80, resetAt)
+	staleSubEnd := now.Add(-48 * time.Hour).UnixMilli()
+	item.SubscriptionEndsAt = &staleSubEnd
+
+	res := ExpiringUsage(model.Usage{QuotaItems: []model.QuotaItem{item}}, ExpiringUsageOptions{Now: now, Within: 24 * time.Hour})
+	if len(res.Opportunities) != 1 {
+		t.Fatalf("stale subscription deadline should fall back to normal reset, got %+v", res.Opportunities)
+	}
+	if res.Opportunities[0].ResetAt != resetAt.UnixMilli() || res.Opportunities[0].SubscriptionEndsAt != nil {
+		t.Fatalf("expected stale deadline to be ignored, got %+v", res.Opportunities[0])
+	}
+}
+
+func TestExpiringUsageSubscriptionDeadlineCapsParentOverlap(t *testing.T) {
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	subEnd := now.Add(time.Hour).UnixMilli()
+	short := quotaItemWithWindow("cliproxy", "cliproxy-codex-x1-primary", "Codex x1 5h", "session", "S", "rolling", 5, 95, now.Add(4*time.Hour))
+	weekly := quotaItemWithWindow("cliproxy", "cliproxy-codex-x1-secondary", "Codex x1 weekly", "weekly", "W", "weekly", 10, 90, now.Add(6*24*time.Hour))
+	short.SubscriptionEndsAt = &subEnd
+	weekly.SubscriptionEndsAt = &subEnd
+
+	res := ExpiringUsage(model.Usage{QuotaItems: []model.QuotaItem{short, weekly}}, ExpiringUsageOptions{Now: now, Within: 24 * time.Hour})
+	op, ok := opportunityByID(res, "cliproxy-codex-x1-primary")
+	if !ok {
+		t.Fatalf("missing short-window opportunity: %+v", res.Opportunities)
+	}
+	if op.Urgency != "extreme" {
+		t.Fatalf("expected extreme urgency due to 1h subscription deadline, got %+v", op)
+	}
+	if op.OverlapContext == nil || !op.OverlapContext.NearParentResetOrExhaustionUpweighted {
+		t.Fatalf("expected parent overlap near-reset upweight, got %+v", op.OverlapContext)
+	}
+}
+
 func quotaItem(provider, id, label string, used, remaining float64, resetAt time.Time) model.QuotaItem {
 	return quotaItemWithWindow(provider, id, label, "session", "S", "rolling", used, remaining, resetAt)
 }

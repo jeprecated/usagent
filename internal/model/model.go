@@ -48,27 +48,32 @@ type ItemError struct {
 }
 
 type QuotaItem struct {
-	ID           string     `json:"id"`
-	Provider     string     `json:"provider"`
-	Label        string     `json:"label"`
-	Window       Window     `json:"window"`
-	Unit         string     `json:"unit"`
-	Limit        float64    `json:"limit"`
-	Used         float64    `json:"used"`
-	Remaining    float64    `json:"remaining"`
-	PercentUsed  float64    `json:"percentUsed"`
-	State        string     `json:"state"`
-	Severity     string     `json:"severity"`
-	Visible      bool       `json:"visible"`
-	Estimated    bool       `json:"estimated,omitempty"`
-	ProviderTier string     `json:"providerTier,omitempty"`
-	ProviderTags []string   `json:"providerTags,omitempty"`
-	ModelTier    string     `json:"modelTier,omitempty"`
-	ModelTags    []string   `json:"modelTags,omitempty"`
-	Refresh      *Refresh   `json:"refresh,omitempty"`
-	Reset        *Reset     `json:"reset,omitempty"`
-	ExpiresAt    *int64     `json:"expiresAt,omitempty"` // when the soonest-expiring banked credit lapses
-	Error        *ItemError `json:"error,omitempty"`
+	ID                   string     `json:"id"`
+	Provider             string     `json:"provider"`
+	Label                string     `json:"label"`
+	Window               Window     `json:"window"`
+	Unit                 string     `json:"unit"`
+	Limit                float64    `json:"limit"`
+	Used                 float64    `json:"used"`
+	Remaining            float64    `json:"remaining"`
+	PercentUsed          float64    `json:"percentUsed"`
+	State                string     `json:"state"`
+	Severity             string     `json:"severity"`
+	Visible              bool       `json:"visible"`
+	Estimated            bool       `json:"estimated,omitempty"`
+	ProviderTier         string     `json:"providerTier,omitempty"`
+	ProviderTags         []string   `json:"providerTags,omitempty"`
+	ModelTier            string     `json:"modelTier,omitempty"`
+	ModelTags            []string   `json:"modelTags,omitempty"`
+	Refresh              *Refresh   `json:"refresh,omitempty"`
+	Reset                *Reset     `json:"reset,omitempty"`
+	ExpiresAt            *int64     `json:"expiresAt,omitempty"`            // when the soonest-expiring banked credit lapses
+	SubscriptionEndsAt   *int64     `json:"subscriptionEndsAt,omitempty"`   // effective subscription expiration/cancellation deadline (Unix ms)
+	CancelsAt            *int64     `json:"cancelsAt,omitempty"`            // provider-detected cancellation/non-renewing expiration (Unix ms)
+	WillRenew            *bool      `json:"willRenew,omitempty"`            // provider-reported auto-renewal flag when known
+	SubscriptionRenewsAt *int64     `json:"subscriptionRenewsAt,omitempty"` // provider-reported next renewal timestamp (Unix ms)
+	EffectiveDeadline    *int64     `json:"effectiveDeadline,omitempty"`    // effective routing deadline min(reset, subscriptionEndsAt) (Unix ms)
+	Error                *ItemError `json:"error,omitempty"`
 }
 
 // ResetOnceState is durable one-shot authorization, not provider config.

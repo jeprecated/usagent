@@ -306,3 +306,33 @@ quota:
 		t.Fatalf("stderr=%q", stderr.String())
 	}
 }
+
+func TestFormatUsageShowsSubscriptionDeadlineNote(t *testing.T) {
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC).UnixMilli()
+	subEnd := now + int64((2*24*time.Hour+time.Hour)/time.Millisecond)
+	staleSubEnd := now - int64((48*time.Hour)/time.Millisecond)
+	willRenew := false
+	usage := model.Usage{
+		GeneratedAt: now,
+		Providers:   []model.Provider{{ID: "cliproxy", Label: "CLIProxy", State: model.ProviderStateFresh}},
+		QuotaItems: []model.QuotaItem{
+			{ID: "a-weekly", Provider: "cliproxy", Label: "Codex A weekly", Window: model.Window{ID: "weekly", Label: "W"}, Unit: "percent", Limit: 100, Remaining: 70, State: "fresh", Visible: true, SubscriptionEndsAt: &subEnd, WillRenew: &willRenew},
+			{ID: "b-weekly", Provider: "cliproxy", Label: "Codex B weekly", Window: model.Window{ID: "weekly", Label: "W"}, Unit: "percent", Limit: 100, Remaining: 80, State: "stale", Visible: true, Refresh: &model.Refresh{LastUpdatedAt: now - int64(time.Hour/time.Millisecond)}, SubscriptionEndsAt: &subEnd},
+			{ID: "c-weekly", Provider: "cliproxy", Label: "Codex C weekly", Window: model.Window{ID: "weekly", Label: "W"}, Unit: "percent", Limit: 100, Remaining: 90, State: "fresh", Visible: true, SubscriptionEndsAt: &staleSubEnd},
+		},
+	}
+	got := FormatUsage(usage)
+	if !strings.Contains(got, "ends in 2d") || !strings.Contains(got, "stale 1h · ends in 2d") {
+		t.Fatalf("FormatUsage() missing subscription deadline note:\n%s", got)
+	}
+	if strings.Count(got, "ends") != 2 {
+		t.Fatalf("stale deadline (>24h past) should be omitted:\n%s", got)
+	}
+	var buf bytes.Buffer
+	if err := writeUsage(&buf, usage, true); err != nil {
+		t.Fatalf("writeUsage JSON: %v", err)
+	}
+	if !strings.Contains(buf.String(), `"subscriptionEndsAt"`) || !strings.Contains(buf.String(), `"willRenew": false`) {
+		t.Fatalf("JSON output missing subscription fields:\n%s", buf.String())
+	}
+}

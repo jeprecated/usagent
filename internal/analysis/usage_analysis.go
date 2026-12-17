@@ -36,14 +36,19 @@ type UsageAnalysisItem struct {
 	Remaining        float64 `json:"remaining"`
 	PercentRemaining float64 `json:"percentRemaining"`
 
-	ResetAt            *int64   `json:"resetAt,omitempty"`
-	ResetSource        string   `json:"resetSource,omitempty"`
-	TimeRemainingMs    *int64   `json:"timeRemainingMs,omitempty"`
-	WindowDurationMs   *int64   `json:"windowDurationMs,omitempty"`
-	WindowStartedAt    *int64   `json:"windowStartedAt,omitempty"`
-	WindowElapsedMs    *int64   `json:"windowElapsedMs,omitempty"`
-	ElapsedRatio       *float64 `json:"elapsedRatio,omitempty"`
-	TimeRemainingRatio *float64 `json:"timeRemainingRatio,omitempty"`
+	ResetAt              *int64   `json:"resetAt,omitempty"`
+	ResetSource          string   `json:"resetSource,omitempty"`
+	SubscriptionEndsAt   *int64   `json:"subscriptionEndsAt,omitempty"`
+	CancelsAt            *int64   `json:"cancelsAt,omitempty"`
+	WillRenew            *bool    `json:"willRenew,omitempty"`
+	SubscriptionRenewsAt *int64   `json:"subscriptionRenewsAt,omitempty"`
+	EffectiveDeadline    *int64   `json:"effectiveDeadline,omitempty"`
+	TimeRemainingMs      *int64   `json:"timeRemainingMs,omitempty"`
+	WindowDurationMs     *int64   `json:"windowDurationMs,omitempty"`
+	WindowStartedAt      *int64   `json:"windowStartedAt,omitempty"`
+	WindowElapsedMs      *int64   `json:"windowElapsedMs,omitempty"`
+	ElapsedRatio         *float64 `json:"elapsedRatio,omitempty"`
+	TimeRemainingRatio   *float64 `json:"timeRemainingRatio,omitempty"`
 
 	Pace                *UsagePace       `json:"pace,omitempty"`
 	Pressure            *UsagePressure   `json:"pressure,omitempty"`
@@ -113,27 +118,56 @@ func analyzeItem(item model.QuotaItem, now time.Time) UsageAnalysisItem {
 	}
 
 	out := UsageAnalysisItem{
-		Provider:         item.Provider,
-		ItemID:           item.ID,
-		Label:            item.Label,
-		Unit:             unit,
-		State:            item.State,
-		Severity:         item.Severity,
-		Visible:          item.Visible,
-		Limit:            round3(item.Limit),
-		Used:             round3(item.Used),
-		Remaining:        round3(item.Remaining),
-		PercentRemaining: percent,
+		Provider:             item.Provider,
+		ItemID:               item.ID,
+		Label:                item.Label,
+		Unit:                 unit,
+		State:                item.State,
+		Severity:             item.Severity,
+		Visible:              item.Visible,
+		Limit:                round3(item.Limit),
+		Used:                 round3(item.Used),
+		Remaining:            round3(item.Remaining),
+		PercentRemaining:     percent,
+		SubscriptionEndsAt:   cloneInt64Ptr(item.SubscriptionEndsAt),
+		CancelsAt:            cloneInt64Ptr(item.CancelsAt),
+		WillRenew:            cloneBoolPtr(item.WillRenew),
+		SubscriptionRenewsAt: cloneInt64Ptr(item.SubscriptionRenewsAt),
 	}
 
 	resetAt, resetSource, hasReset := resetInfo(item)
+	subDeadline, hasSub := activeSubscriptionDeadlineMs(item, now)
+	deadline := resetAt
+	hasDeadline := hasReset
+	cappedBySub := false
+	if hasSub && (!hasReset || subDeadline < resetAt) {
+		deadline = subDeadline
+		hasDeadline = true
+		cappedBySub = true
+	}
+	if cappedBySub {
+		out.EffectiveDeadline = int64Ptr(deadline)
+	} else if item.EffectiveDeadline != nil && *item.EffectiveDeadline > 0 {
+		out.EffectiveDeadline = int64Ptr(*item.EffectiveDeadline)
+	} else if hasSub && hasReset {
+		out.EffectiveDeadline = int64Ptr(resetAt)
+	}
+
 	var timeRemaining time.Duration
 	if hasReset {
 		out.ResetAt = int64Ptr(resetAt)
 		out.ResetSource = resetSource
-		timeRemaining = time.Duration(resetAt-now.UnixMilli()) * time.Millisecond
+	}
+	if hasDeadline {
+		timeRemaining = time.Duration(deadline-now.UnixMilli()) * time.Millisecond
 		out.TimeRemainingMs = int64Ptr(timeRemaining.Milliseconds())
-		if timeRemaining <= 0 {
+		if cappedBySub {
+			caveats = append(caveats, "remaining time and pace are capped by subscription expiration deadline")
+			if timeRemaining <= 0 {
+				confidence = ConfidenceLow
+				caveats = append(caveats, "subscription end deadline is not in the future")
+			}
+		} else if timeRemaining <= 0 {
 			confidence = ConfidenceLow
 			caveats = append(caveats, "reset time is not in the future")
 		}
@@ -154,14 +188,21 @@ func analyzeItem(item model.QuotaItem, now time.Time) UsageAnalysisItem {
 				confidence = ConfidenceLow
 				caveats = append(caveats, "window start was inferred after the analysis time")
 			} else {
-				elapsedRatio := clamp(float64(elapsed)/float64(duration), 0, 1)
+				effectiveDuration := duration
+				if cappedBySub {
+					effectiveDuration = time.Duration(deadline-startedAt) * time.Millisecond
+				}
+				elapsedRatio := 1.0
 				remainingRatio := 0.0
-				if timeRemaining > 0 {
-					remainingRatio = clamp(float64(timeRemaining)/float64(duration), 0, 1)
+				if effectiveDuration > 0 && (!cappedBySub || deadline > now.UnixMilli()) {
+					elapsedRatio = clamp(float64(elapsed)/float64(effectiveDuration), 0, 1)
+					if timeRemaining > 0 {
+						remainingRatio = clamp(float64(timeRemaining)/float64(effectiveDuration), 0, 1)
+					}
 				}
 				out.ElapsedRatio = float64Ptr(round3(elapsedRatio))
 				out.TimeRemainingRatio = float64Ptr(round3(remainingRatio))
-				out.Pace, out.Pressure, out.ProjectedExhaustion = pacePressureProjection(item, elapsed, timeRemaining, now, resetAt)
+				out.Pace, out.Pressure, out.ProjectedExhaustion = pacePressureProjection(item, elapsed, timeRemaining, now, deadline)
 			}
 		}
 	} else {

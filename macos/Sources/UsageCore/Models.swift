@@ -33,6 +33,11 @@ public struct QuotaItem: Decodable {
   public var limit: Double?
   public var percentUsed: Double?
   public var expiresAt: Double?
+  public var subscriptionEndsAt: Double?
+  public var cancelsAt: Double?
+  public var willRenew: Bool?
+  public var subscriptionRenewsAt: Double?
+  public var effectiveDeadline: Double?
   public var window: QuotaWindow?
   public var reset: QuotaReset?
   public var refresh: QuotaRefresh?
@@ -53,6 +58,11 @@ public struct QuotaItem: Decodable {
     limit = c.number(.limit)
     percentUsed = c.number(.percentUsed)
     expiresAt = c.number(.expiresAt)
+    subscriptionEndsAt = c.number(.subscriptionEndsAt)
+    cancelsAt = c.number(.cancelsAt)
+    willRenew = c.lenient(.willRenew)
+    subscriptionRenewsAt = c.number(.subscriptionRenewsAt)
+    effectiveDeadline = c.number(.effectiveDeadline)
     window = c.lenient(.window)
     reset = c.lenient(.reset)
     refresh = c.lenient(.refresh)
@@ -61,7 +71,9 @@ public struct QuotaItem: Decodable {
 
   enum Key: String, CodingKey {
     case id, provider, label, shortLabel, visible, state, severity, unit
-    case remaining, used, limit, percentUsed, expiresAt, window, reset, refresh, error
+    case remaining, used, limit, percentUsed, expiresAt
+    case subscriptionEndsAt, cancelsAt, willRenew, subscriptionRenewsAt, effectiveDeadline
+    case window, reset, refresh, error
   }
 }
 

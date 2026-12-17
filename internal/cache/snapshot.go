@@ -265,6 +265,10 @@ func cloneItems(in []model.QuotaItem) []model.QuotaItem {
 	out := make([]model.QuotaItem, len(in))
 	copy(out, in)
 	for i := range out {
+		if in[i].Window.ResetAt != nil {
+			v := *in[i].Window.ResetAt
+			out[i].Window.ResetAt = &v
+		}
 		if in[i].Refresh != nil {
 			r := *in[i].Refresh
 			out[i].Refresh = &r
@@ -272,6 +276,30 @@ func cloneItems(in []model.QuotaItem) []model.QuotaItem {
 		if in[i].Reset != nil {
 			r := *in[i].Reset
 			out[i].Reset = &r
+		}
+		if in[i].ExpiresAt != nil {
+			v := *in[i].ExpiresAt
+			out[i].ExpiresAt = &v
+		}
+		if in[i].SubscriptionEndsAt != nil {
+			v := *in[i].SubscriptionEndsAt
+			out[i].SubscriptionEndsAt = &v
+		}
+		if in[i].CancelsAt != nil {
+			v := *in[i].CancelsAt
+			out[i].CancelsAt = &v
+		}
+		if in[i].WillRenew != nil {
+			v := *in[i].WillRenew
+			out[i].WillRenew = &v
+		}
+		if in[i].SubscriptionRenewsAt != nil {
+			v := *in[i].SubscriptionRenewsAt
+			out[i].SubscriptionRenewsAt = &v
+		}
+		if in[i].EffectiveDeadline != nil {
+			v := *in[i].EffectiveDeadline
+			out[i].EffectiveDeadline = &v
 		}
 		if in[i].Error != nil {
 			e := *in[i].Error

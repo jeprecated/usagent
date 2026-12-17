@@ -113,6 +113,45 @@ func TestUsageAnalysisPercentCurrencyAndCountUnits(t *testing.T) {
 	}
 }
 
+func TestUsageAnalysisHonorsSubscriptionDeadline(t *testing.T) {
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	resetAt := now.Add(6 * 24 * time.Hour).UnixMilli()
+	subEnd := now.Add(24 * time.Hour).UnixMilli()
+	willRenew := false
+	item := analysisQuotaItem("cliproxy", "cliproxy-codex-x1-secondary", "Codex x1 weekly", "percent", 100, 20, 80, resetAt)
+	item.Window = model.Window{ID: "weekly", Label: "W", Kind: "weekly", ResetAt: &resetAt}
+	item.Reset = &model.Reset{ResetAt: resetAt, ResetWindowID: "weekly", Source: "provider"}
+	item.SubscriptionEndsAt = &subEnd
+	item.CancelsAt = &subEnd
+	item.WillRenew = &willRenew
+
+	got := AnalyzeUsage(model.Usage{QuotaItems: []model.QuotaItem{item}}, UsageAnalysisOptions{Now: now}).Items[0]
+	if got.ResetAt == nil || *got.ResetAt != resetAt {
+		t.Fatalf("resetAt should retain quota window reset: %+v", got)
+	}
+	if got.EffectiveDeadline == nil || *got.EffectiveDeadline != subEnd {
+		t.Fatalf("effectiveDeadline = %v; want %d", got.EffectiveDeadline, subEnd)
+	}
+	if got.TimeRemainingMs == nil || *got.TimeRemainingMs != int64((24*time.Hour)/time.Millisecond) {
+		t.Fatalf("timeRemainingMs = %v; want 24h", got.TimeRemainingMs)
+	}
+	if got.ElapsedRatio == nil || *got.ElapsedRatio != 0.5 || got.TimeRemainingRatio == nil || *got.TimeRemainingRatio != 0.5 {
+		t.Fatalf("expected 0.5/0.5 deadline ratios, got elapsed=%v remaining=%v", got.ElapsedRatio, got.TimeRemainingRatio)
+	}
+	if got.Pressure == nil || got.Pressure.Value != 4 || got.Pressure.Level != "high" {
+		t.Fatalf("expected high pressure 4, got %+v", got.Pressure)
+	}
+	if got.ProjectedExhaustion == nil || got.ProjectedExhaustion.BeforeReset {
+		t.Fatalf("projected exhaustion should be after subscription deadline: %+v", got.ProjectedExhaustion)
+	}
+	if got.WillRenew == nil || *got.WillRenew != false {
+		t.Fatalf("willRenew = %v; want false", got.WillRenew)
+	}
+	if !analysisCaveatsContain(got.Caveats, "subscription expiration deadline") {
+		t.Fatalf("missing subscription deadline caveat: %+v", got.Caveats)
+	}
+}
+
 func analysisQuotaItem(provider, id, label, unit string, limit, used, remaining float64, resetAt int64) model.QuotaItem {
 	return model.QuotaItem{
 		ID:          id,

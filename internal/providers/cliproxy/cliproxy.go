@@ -52,19 +52,24 @@ func (p *Provider) Label() string { return "CLIProxy" }
 // credential is one entry of GET /v8/management/credentials. Never read the
 // "account" field: for API-key credentials it holds the key itself.
 type credential struct {
-	AuthIndex   string `json:"auth_index"`
-	Name        string `json:"name"`
-	Type        string `json:"type"`
-	Provider    string `json:"provider"`
-	Label       string `json:"label"`
-	Email       string `json:"email"`
-	DisplayName string `json:"display_name"`
-	Note        string `json:"note"`
-	AccountType string `json:"account_type"`
-	ProjectID   string `json:"project_id"`
-	Disabled    bool   `json:"disabled"`
-	RuntimeOnly bool   `json:"runtime_only"`
-	IDToken     struct {
+	AuthIndex            string `json:"auth_index"`
+	Name                 string `json:"name"`
+	Type                 string `json:"type"`
+	Provider             string `json:"provider"`
+	Label                string `json:"label"`
+	Email                string `json:"email"`
+	DisplayName          string `json:"display_name"`
+	Note                 string `json:"note"`
+	AccountType          string `json:"account_type"`
+	ProjectID            string `json:"project_id"`
+	Disabled             bool   `json:"disabled"`
+	RuntimeOnly          bool   `json:"runtime_only"`
+	SubscriptionEndsAt   any    `json:"subscription_ends_at"`
+	CancelsAt            any    `json:"cancels_at"`
+	WillRenew            *bool  `json:"will_renew"`
+	SubscriptionRenewsAt any    `json:"subscription_renews_at"`
+	EffectiveDeadline    any    `json:"effective_deadline"`
+	IDToken              struct {
 		ChatGPTAccountID string `json:"chatgpt_account_id"`
 	} `json:"id_token"`
 }
@@ -133,6 +138,7 @@ func (p *Provider) Fetch(ctx context.Context, now time.Time) (providers.Result, 
 			if err != nil {
 				items = []model.QuotaItem{errorItem(acct, err, now)}
 			}
+			applySubscriptionMetadata(items, acct)
 			results[i] = items
 		}(i, acct)
 	}
@@ -434,3 +440,49 @@ func firstNonEmpty(values ...string) string {
 }
 
 func queryEscape(v string) string { return url.QueryEscape(v) }
+
+func applySubscriptionMetadata(items []model.QuotaItem, a account) {
+	subEndsAt := subscriptionTimeMs(a.SubscriptionEndsAt)
+	cancelsAt := subscriptionTimeMs(a.CancelsAt)
+	renewsAt := subscriptionTimeMs(a.SubscriptionRenewsAt)
+	effectiveDeadline := subscriptionTimeMs(a.EffectiveDeadline)
+	if subEndsAt == nil && cancelsAt == nil && a.WillRenew == nil && renewsAt == nil && effectiveDeadline == nil {
+		return
+	}
+	for i := range items {
+		items[i].SubscriptionEndsAt = cloneInt64Ptr(subEndsAt)
+		items[i].CancelsAt = cloneInt64Ptr(cancelsAt)
+		items[i].WillRenew = cloneBoolPtr(a.WillRenew)
+		items[i].SubscriptionRenewsAt = cloneInt64Ptr(renewsAt)
+		items[i].EffectiveDeadline = cloneInt64Ptr(effectiveDeadline)
+	}
+}
+
+func subscriptionTimeMs(v any) *int64 {
+	if ms := timeMs(v); ms != nil {
+		return ms
+	}
+	if s := text(v); s != "" {
+		if t, err := time.Parse("2006-01-02", s); err == nil {
+			ms := t.UTC().UnixMilli()
+			return &ms
+		}
+	}
+	return nil
+}
+
+func cloneInt64Ptr(v *int64) *int64 {
+	if v == nil {
+		return nil
+	}
+	c := *v
+	return &c
+}
+
+func cloneBoolPtr(v *bool) *bool {
+	if v == nil {
+		return nil
+	}
+	c := *v
+	return &c
+}

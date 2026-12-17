@@ -11,9 +11,10 @@ import (
 )
 
 const (
-	ConfidenceHigh   = "high"
-	ConfidenceMedium = "medium"
-	ConfidenceLow    = "low"
+	ConfidenceHigh             = "high"
+	ConfidenceMedium           = "medium"
+	ConfidenceLow              = "low"
+	subscriptionEndGracePeriod = 24 * time.Hour
 )
 
 type ExpiringUsageOptions struct {
@@ -56,6 +57,7 @@ type ExpiringUsageOpportunity struct {
 	ModelTier                      string                       `json:"modelTier,omitempty"`
 	ModelTags                      []string                     `json:"modelTags,omitempty"`
 	ResetAt                        int64                        `json:"resetAt"`
+	SubscriptionEndsAt             *int64                       `json:"subscriptionEndsAt,omitempty"`
 	TimeRemainingMs                int64                        `json:"timeRemainingMs"`
 	EstimatedNaturalUseBeforeReset float64                      `json:"estimatedNaturalUseBeforeReset"`
 	EstimatedWastedAmount          float64                      `json:"estimatedWastedAmount"`
@@ -98,19 +100,22 @@ type expiringCandidate struct {
 }
 
 type quotaWindowInfo struct {
-	item              model.QuotaItem
-	resetAt           int64
-	timeRemaining     time.Duration
-	duration          time.Duration
-	startedAt         int64
-	elapsed           time.Duration
-	familyKey         string
-	familyConfidence  string
-	familyHeuristic   bool
-	hasOverlapFamily  bool
-	parentDemand      float64
-	percentRemaining  float64
-	windowDescription string
+	item                 model.QuotaItem
+	resetAt              int64
+	timeRemaining        time.Duration
+	duration             time.Duration
+	startedAt            int64
+	elapsed              time.Duration
+	hasReset             bool
+	cappedBySubscription bool
+	subscriptionEndsAt   *int64
+	familyKey            string
+	familyConfidence     string
+	familyHeuristic      bool
+	hasOverlapFamily     bool
+	parentDemand         float64
+	percentRemaining     float64
+	windowDescription    string
 }
 
 func ExpiringUsage(usage model.Usage, opts ExpiringUsageOptions) ExpiringUsageResponse {
@@ -183,7 +188,7 @@ func expiringOpportunity(item model.QuotaItem, opts ExpiringUsageOptions, now ti
 		caveats = append(caveats, fmt.Sprintf("natural use estimated from %s (%d samples)", rateSource, rate.Samples))
 	} else if info.duration > 0 {
 		if info.elapsed > 0 {
-			natural = estimateNaturalUse(item, info.duration, info.timeRemaining)
+			natural = estimateNaturalUseFromElapsed(item, info.elapsed, info.timeRemaining)
 			confidence = ConfidenceMedium
 			caveats = append(caveats, "burn rate inferred from window elapsed ratio, not historical samples")
 		} else {
@@ -216,8 +221,18 @@ func expiringOpportunity(item model.QuotaItem, opts ExpiringUsageOptions, now ti
 	if unit == "" {
 		unit = "units"
 	}
-	reasons := []string{
-		fmt.Sprintf("%s remains with about %s until reset", formatAmount(item.Remaining, unit), formatDurationApprox(info.timeRemaining)),
+	var reasons []string
+	if info.cappedBySubscription {
+		reasons = []string{
+			fmt.Sprintf("%s remains with about %s until subscription ends", formatAmount(item.Remaining, unit), formatDurationApprox(info.timeRemaining)),
+		}
+		if info.hasReset {
+			reasons = append(reasons, "subscription ends before quota window reset")
+		}
+	} else {
+		reasons = []string{
+			fmt.Sprintf("%s remains with about %s until reset", formatAmount(item.Remaining, unit), formatDurationApprox(info.timeRemaining)),
+		}
 	}
 	if rateSource != "" {
 		reasons = append(reasons, "recent local history burn rate is unlikely to consume the remainder")
@@ -239,6 +254,7 @@ func expiringOpportunity(item model.QuotaItem, opts ExpiringUsageOptions, now ti
 		ModelTier:                      item.ModelTier,
 		ModelTags:                      cloneStrings(item.ModelTags),
 		ResetAt:                        info.resetAt,
+		SubscriptionEndsAt:             cloneInt64Ptr(info.subscriptionEndsAt),
 		TimeRemainingMs:                info.timeRemaining.Milliseconds(),
 		EstimatedNaturalUseBeforeReset: round3(natural),
 		EstimatedWastedAmount:          round3(wasted),
@@ -271,36 +287,54 @@ func quotaWindowInfos(items []model.QuotaItem, now time.Time) []quotaWindowInfo 
 }
 
 func quotaWindowInfoForItem(item model.QuotaItem, now time.Time) (quotaWindowInfo, bool) {
-	resetAt, ok := resetAtMs(item)
-	if !ok {
+	resetAt, hasReset := resetAtMs(item)
+	subDeadline, hasSub := activeSubscriptionDeadlineMs(item, now)
+	if !hasReset && !hasSub {
 		return quotaWindowInfo{}, false
 	}
-	duration, inferred := inferWindowDuration(item)
-	if !inferred {
-		duration = 0
+	var duration time.Duration
+	var startedAt int64
+	var elapsed time.Duration
+	effectiveReset := resetAt
+	cappedBySub := false
+	var subEndsPtr *int64
+	if hasSub {
+		v := subDeadline
+		subEndsPtr = &v
 	}
-	timeRemaining := time.Duration(resetAt-now.UnixMilli()) * time.Millisecond
-	startedAt := int64(0)
-	elapsed := time.Duration(0)
-	if duration > 0 {
-		startedAt = resetAt - duration.Milliseconds()
-		elapsed = time.Duration(now.UnixMilli()-startedAt) * time.Millisecond
+	if hasReset {
+		if d, inferred := inferWindowDuration(item); inferred {
+			duration = d
+			startedAt = resetAt - duration.Milliseconds()
+			elapsed = time.Duration(now.UnixMilli()-startedAt) * time.Millisecond
+		}
+		if hasSub && subDeadline < resetAt {
+			effectiveReset = subDeadline
+			cappedBySub = true
+		}
+	} else {
+		effectiveReset = subDeadline
+		cappedBySub = true
 	}
+	timeRemaining := time.Duration(effectiveReset-now.UnixMilli()) * time.Millisecond
 	familyKey, familyConfidence, heuristic, hasFamily := overlapFamily(item)
 	return quotaWindowInfo{
-		item:              item,
-		resetAt:           resetAt,
-		timeRemaining:     timeRemaining,
-		duration:          duration,
-		startedAt:         startedAt,
-		elapsed:           elapsed,
-		familyKey:         familyKey,
-		familyConfidence:  familyConfidence,
-		familyHeuristic:   heuristic,
-		hasOverlapFamily:  hasFamily,
-		parentDemand:      estimateNaturalUse(item, duration, timeRemaining),
-		percentRemaining:  percentRemaining(item),
-		windowDescription: windowDescription(item),
+		item:                 item,
+		resetAt:              effectiveReset,
+		timeRemaining:        timeRemaining,
+		duration:             duration,
+		startedAt:            startedAt,
+		elapsed:              elapsed,
+		hasReset:             hasReset,
+		cappedBySubscription: cappedBySub,
+		subscriptionEndsAt:   subEndsPtr,
+		familyKey:            familyKey,
+		familyConfidence:     familyConfidence,
+		familyHeuristic:      heuristic,
+		hasOverlapFamily:     hasFamily,
+		parentDemand:         estimateNaturalUseFromElapsed(item, elapsed, timeRemaining),
+		percentRemaining:     percentRemaining(item),
+		windowDescription:    windowDescription(item),
 	}, true
 }
 
@@ -485,16 +519,44 @@ func futureShortCapacity(child quotaWindowInfo, windows int) float64 {
 	return float64(windows) * capacity
 }
 
-func estimateNaturalUse(item model.QuotaItem, duration, timeRemaining time.Duration) float64 {
-	if duration <= 0 {
-		return 0
-	}
-	elapsed := duration - timeRemaining
-	if elapsed <= 0 {
+func estimateNaturalUseFromElapsed(item model.QuotaItem, elapsed, timeRemaining time.Duration) float64 {
+	if elapsed <= 0 || timeRemaining <= 0 {
 		return 0
 	}
 	burnPerMs := item.Used / float64(elapsed.Milliseconds())
 	return clamp(burnPerMs*float64(timeRemaining.Milliseconds()), 0, item.Remaining+item.Used)
+}
+
+func activeSubscriptionDeadlineMs(item model.QuotaItem, now time.Time) (int64, bool) {
+	var deadline int64
+	switch {
+	case item.SubscriptionEndsAt != nil && *item.SubscriptionEndsAt > 0:
+		deadline = *item.SubscriptionEndsAt
+	case item.CancelsAt != nil && *item.CancelsAt > 0:
+		deadline = *item.CancelsAt
+	default:
+		return 0, false
+	}
+	if now.UnixMilli()-deadline > int64(subscriptionEndGracePeriod/time.Millisecond) {
+		return 0, false
+	}
+	return deadline, true
+}
+
+func cloneInt64Ptr(v *int64) *int64 {
+	if v == nil {
+		return nil
+	}
+	c := *v
+	return &c
+}
+
+func cloneBoolPtr(v *bool) *bool {
+	if v == nil {
+		return nil
+	}
+	c := *v
+	return &c
 }
 
 func overlapCaveats(child, parent quotaWindowInfo) []string {
