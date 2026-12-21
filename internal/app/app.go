@@ -41,6 +41,7 @@ type App struct {
 	refreshes         sync.WaitGroup
 	resetMu           sync.Mutex
 	claudeResetMu     sync.Mutex
+	cliProxyResetMu   sync.Mutex
 	resetOnceDaemon   atomic.Bool
 	resetEventsDaemon atomic.Bool
 	ResetEvents       *resetevents.Store
@@ -207,6 +208,7 @@ func (a *App) Usage(now time.Time) model.Usage {
 	if claudeReset.Status != "off" {
 		u.ClaudeResetOnce = &claudeReset
 	}
+	u.CLIProxyResetOnce = a.cliProxyResetSummaries()
 	return u
 }
 
@@ -362,6 +364,9 @@ func (a *App) RefreshOne(ctx context.Context, p providers.Provider, now time.Tim
 	}
 	result, err := p.Fetch(ctx, now)
 	a.recordRefresh(p, result, err, now)
+	if cp, ok := p.(*cliproxy.Provider); ok && err == nil && a.resetOnceDaemon.Load() {
+		a.refreshCLIProxyResets(ctx, cp, result.Items)
+	}
 }
 
 // EnableResetEvents is daemon-only: local CLI refreshes never write the event log.

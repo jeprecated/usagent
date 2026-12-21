@@ -95,16 +95,36 @@ type ChatGPTResetOnce = ResetOnceState
 // ClaudeResetOnce is durable one-shot authorization for Claude Code banked resets.
 type ClaudeResetOnce = ResetOnceState
 
+// ResetChoice is local-only. Quota values are cached hints for the picker.
+type ResetChoice struct {
+	Provider        string   `json:"provider"`
+	Label           string   `json:"label"`
+	Account         string   `json:"account,omitempty"`
+	Binding         string   `json:"binding,omitempty"`
+	Status          string   `json:"status"`
+	WeeklyRemaining *float64 `json:"weeklyRemaining,omitempty"`
+	Resets          *int     `json:"resets,omitempty"`
+	SavedOnly       bool     `json:"savedOnly,omitempty"`
+}
+
+// CLIProxyResetSummary is safe for the unauthenticated usage view.
+type CLIProxyResetSummary struct {
+	Label   string `json:"label"`
+	Status  string `json:"status"`
+	Message string `json:"message,omitempty"`
+}
+
 type Usage struct {
-	SchemaVersion    int               `json:"schemaVersion"`
-	Service          string            `json:"service"`
-	GeneratedAt      int64             `json:"generatedAt"`
-	StartedAt        int64             `json:"startedAt"`
-	Stale            bool              `json:"stale"`
-	Providers        []Provider        `json:"providers"`
-	QuotaItems       []QuotaItem       `json:"quotaItems"`
-	ChatGPTResetOnce *ChatGPTResetOnce `json:"chatgptResetOnce,omitempty"`
-	ClaudeResetOnce  *ClaudeResetOnce  `json:"claudeResetOnce,omitempty"`
+	SchemaVersion     int                    `json:"schemaVersion"`
+	Service           string                 `json:"service"`
+	GeneratedAt       int64                  `json:"generatedAt"`
+	StartedAt         int64                  `json:"startedAt"`
+	Stale             bool                   `json:"stale"`
+	Providers         []Provider             `json:"providers"`
+	QuotaItems        []QuotaItem            `json:"quotaItems"`
+	ChatGPTResetOnce  *ChatGPTResetOnce      `json:"chatgptResetOnce,omitempty"`
+	ClaudeResetOnce   *ClaudeResetOnce       `json:"claudeResetOnce,omitempty"`
+	CLIProxyResetOnce []CLIProxyResetSummary `json:"cliproxyResetOnce,omitempty"`
 }
 
 type ProvidersResponse struct {

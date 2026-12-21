@@ -16,19 +16,16 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/term"
+
 	"github.com/jeprecated/usagent/internal/clientpolicy"
 	"github.com/jeprecated/usagent/internal/config"
 	"github.com/jeprecated/usagent/internal/model"
 )
 
 func RunResetOnce(ctx context.Context, args []string, stdout, stderr io.Writer) error {
-	in, inErr := os.Stdin.Stat()
-	outFile, ok := stdout.(*os.File)
-	interactive := ok && inErr == nil && in.Mode()&os.ModeCharDevice != 0
-	if interactive {
-		out, err := outFile.Stat()
-		interactive = err == nil && out.Mode()&os.ModeCharDevice != 0
-	}
+	out, ok := stdout.(*os.File)
+	interactive := ok && term.IsTerminal(int(os.Stdin.Fd())) && term.IsTerminal(int(out.Fd()))
 	return runResetOnce(ctx, args, os.Stdin, interactive, stdout, stderr)
 }
 
@@ -49,8 +46,17 @@ func runResetOnce(ctx context.Context, args []string, stdin io.Reader, interacti
 	fs.BoolVar(&opts.JSON, "json", false, "print JSON")
 	fs.BoolVar(&acknowledge, "acknowledge-unknown", false, "acknowledge an outcome already manually reconciled")
 	fs.BoolVar(&nowRequested, "now", false, "after arming, immediately check fresh weekly usage and use one credit if exhausted")
-	var provider string
-	fs.StringVar(&provider, "provider", "chatgpt", "chatgpt or claude-code")
+	var provider, account string
+	var providerSet, accountSet, timeoutSet bool
+	fs.StringVar(&provider, "provider", "chatgpt", "chatgpt, claude-code or cliproxy")
+	fs.Func("account", "CLIProxy account name or auth_index", func(value string) error {
+		if accountSet {
+			return errors.New("select exactly one CLIProxy account")
+		}
+		accountSet = true
+		account = strings.TrimSpace(value)
+		return nil
+	})
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
@@ -59,6 +65,10 @@ func runResetOnce(ctx context.Context, args []string, stdin io.Reader, interacti
 	}
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
+		case "provider":
+			providerSet = true
+		case "timeout":
+			timeoutSet = true
 		case "daemon-url":
 			opts.DaemonURLSet = true
 		case "host":
@@ -67,6 +77,17 @@ func runResetOnce(ctx context.Context, args []string, stdin io.Reader, interacti
 			opts.PortSet = true
 		}
 	})
+	if accountSet && !providerSet {
+		provider = "cliproxy"
+	}
+	isProxy := strings.EqualFold(strings.TrimSpace(provider), "cliproxy")
+	pick := interactive && !opts.JSON && !accountSet && !nowRequested && (!providerSet || isProxy)
+	if isProxy && account == "" && !pick {
+		return errors.New("CLIProxy reset-once requires --account")
+	}
+	if accountSet && !isProxy {
+		return errors.New("--account is only valid for CLIProxy")
+	}
 	cfg, err := config.Load(opts.ConfigPath)
 	if err != nil {
 		return err
@@ -86,6 +107,39 @@ func runResetOnce(ctx context.Context, args []string, stdin io.Reader, interacti
 	if u.Hostname() != "localhost" && (ip == nil || !ip.IsLoopback()) {
 		return errors.New("reset-once only controls a local loopback daemon; use --daemon-url http://127.0.0.1:PORT")
 	}
+	if opts.Timeout <= 0 {
+		return errors.New("--timeout must be positive")
+	}
+	// Never route spending authority through an environment-configured proxy,
+	// redirect, alternate daemon or local fallback after an ambiguous response.
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	displayName, binding := account, ""
+	if pick {
+		lookupCtx, done := context.WithTimeout(ctx, opts.Timeout)
+		choices, err := loadResetChoices(lookupCtx, client, u, action, isProxy)
+		done()
+		if err != nil {
+			return err
+		}
+		choice, ok, err := pickResetAccount(ctx, stdin, stdout, action, choices)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return nil
+		}
+		provider, account, displayName = choice.Provider, choice.Account, choice.Label
+		isProxy = provider == "cliproxy"
+		if action == "arm" {
+			binding = choice.Binding
+		}
+	}
+	if isProxy && action == "arm" && !timeoutSet {
+		opts.Timeout = 40 * time.Second
+	}
 	route, confirm, label, err := resetOnceRoute(provider)
 	if err != nil {
 		return err
@@ -93,20 +147,15 @@ func runResetOnce(ctx context.Context, args []string, stdin io.Reader, interacti
 	if nowRequested && route != "/v1/chatgpt/reset-once" {
 		return errors.New("--now is currently supported only for chatgpt")
 	}
-	confirm = action + "-" + confirm
-	if opts.Timeout <= 0 {
-		return errors.New("--timeout must be positive")
+	if isProxy {
+		u.RawQuery = url.Values{"account": {account}}.Encode()
+		label += " " + displayName
 	}
+	confirm = action + "-" + confirm
 	parentCtx := ctx
 	ctx, cancel := context.WithTimeout(ctx, opts.Timeout)
 	defer cancel()
-	// Never route spending authority through an environment-configured proxy,
-	// redirect, alternate daemon or local fallback after an ambiguous response.
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.Proxy = nil
-	defer transport.CloseIdleConnections()
-	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	state, err := requestResetOnce(ctx, client, u, route, action, confirm, acknowledge)
+	state, err := requestResetOnce(ctx, client, u, route, action, confirm, binding, acknowledge)
 	if err != nil {
 		return err
 	}
@@ -124,7 +173,7 @@ func runResetOnce(ctx context.Context, args []string, stdin io.Reader, interacti
 			// human confirmation must not consume the redemption request budget.
 			nowCtx, cancelNow := context.WithTimeout(parentCtx, max(opts.Timeout, 40*time.Second))
 			defer cancelNow()
-			state, err = requestResetOnce(nowCtx, client, u, route, "use-now", "use-now-chatgpt-reset-once", false)
+			state, err = requestResetOnce(nowCtx, client, u, route, "use-now", "use-now-chatgpt-reset-once", "", false)
 			if err != nil {
 				return err
 			}
@@ -139,7 +188,7 @@ func runResetOnce(ctx context.Context, args []string, stdin io.Reader, interacti
 	return err
 }
 
-func requestResetOnce(ctx context.Context, client *http.Client, origin *url.URL, route, action, confirm string, acknowledge bool) (model.ResetOnceState, error) {
+func requestResetOnce(ctx context.Context, client *http.Client, origin *url.URL, route, action, confirm, binding string, acknowledge bool) (model.ResetOnceState, error) {
 	u := *origin
 	u.Path = route
 	method := http.MethodGet
@@ -160,6 +209,9 @@ func requestResetOnce(ctx context.Context, client *http.Client, origin *url.URL,
 	if method == http.MethodPost {
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("X-Usagent-Action", confirm)
+		if binding != "" {
+			req.Header.Set("X-Usagent-Account-Binding", binding)
+		}
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -218,10 +270,12 @@ func resetOnceRoute(provider string) (path, confirm, label string, err error) {
 	switch strings.ToLower(strings.TrimSpace(provider)) {
 	case "", "chatgpt":
 		return "/v1/chatgpt/reset-once", "chatgpt-reset-once", "ChatGPT", nil
+	case "cliproxy":
+		return "/v1/cliproxy/reset-once", "cliproxy-reset-once", "CLIProxy", nil
 	case "claude-code", "claude", "claudeoauth":
 		return "/v1/claude-code/reset-once", "claude-code-reset-once", "Claude", nil
 	default:
-		return "", "", "", errors.New("reset-once --provider must be chatgpt or claude-code")
+		return "", "", "", errors.New("reset-once --provider must be chatgpt, claude-code or cliproxy")
 	}
 }
 

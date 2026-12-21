@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"os"
@@ -149,6 +150,19 @@ func (p *Provider) FetchForReset(ctx context.Context, now time.Time) (providers.
 	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
 		return providers.Result{}, false, err
 	}
+	return providers.Result{Items: Normalize(payload, now, p.cfg.RefreshMs, p.cfg.StaleMs)}, weeklyExhausted(payload), nil
+}
+
+// WeeklyExhaustedJSON checks raw usage without rounding or including model limits.
+func WeeklyExhaustedJSON(body []byte) (bool, error) {
+	var payload usagePayload
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return false, err
+	}
+	return weeklyExhausted(payload), nil
+}
+
+func weeklyExhausted(payload usagePayload) bool {
 	weeklyCount, exhausted := 0, false
 	if payload.RateLimit != nil {
 		for _, w := range []*usageWindow{payload.RateLimit.PrimaryWindow, payload.RateLimit.SecondaryWindow} {
@@ -158,7 +172,7 @@ func (p *Provider) FetchForReset(ctx context.Context, now time.Time) (providers.
 			}
 		}
 	}
-	return providers.Result{Items: Normalize(payload, now, p.cfg.RefreshMs, p.cfg.StaleMs)}, weeklyCount == 1 && exhausted, nil
+	return weeklyCount == 1 && exhausted
 }
 
 func (p *Provider) ListResetCredits(ctx context.Context, now time.Time) (model.ChatGPTResetCreditsResponse, error) {
@@ -171,8 +185,12 @@ func (p *Provider) ListResetCredits(ctx context.Context, now time.Time) (model.C
 		retry := ratelimit.RetryAfter(resp.Header, now)
 		return model.ChatGPTResetCreditsResponse{}, providers.HTTPStatusError("chatgpt reset credits", resp.StatusCode, retry, resp.Body)
 	}
+	return DecodeResetCredits(resp.Body, now)
+}
+
+func DecodeResetCredits(r io.Reader, now time.Time) (model.ChatGPTResetCreditsResponse, error) {
 	var payload resetCreditsPayload
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+	if err := json.NewDecoder(r).Decode(&payload); err != nil {
 		return model.ChatGPTResetCreditsResponse{}, err
 	}
 	credits := make([]model.ChatGPTResetCredit, 0, len(payload.Credits))
@@ -207,13 +225,20 @@ func (p *Provider) ConsumeResetCredit(ctx context.Context, creditID, redeemReque
 		retry := ratelimit.RetryAfter(resp.Header, now)
 		return model.ChatGPTResetConsumeResponse{}, providers.HTTPStatusError("chatgpt consume reset credit", resp.StatusCode, retry, resp.Body)
 	}
+	return DecodeResetConsumption(resp.Body, creditID, redeemRequestID, now)
+}
+
+func DecodeResetConsumption(r io.Reader, creditID, redeemRequestID string, now time.Time) (model.ChatGPTResetConsumeResponse, error) {
 	var payload consumePayload
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+	if err := json.NewDecoder(r).Decode(&payload); err != nil {
 		return model.ChatGPTResetConsumeResponse{}, err
 	}
 	redeemedAt := payload.RedeemedAt
 	if payload.Credit != nil && payload.Credit.RedeemedAt != "" {
 		redeemedAt = payload.Credit.RedeemedAt
+	}
+	if payload.Credit != nil && payload.Credit.ID != "" && payload.Credit.ID != creditID {
+		return model.ChatGPTResetConsumeResponse{}, errors.New("chatgpt reset response identified a different credit")
 	}
 	if !consumeConfirmed(payload, redeemedAt) {
 		return model.ChatGPTResetConsumeResponse{}, errors.New("chatgpt reset redemption outcome is unconfirmed")

@@ -7,6 +7,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -58,29 +59,11 @@ func (api API) setChatGPTResetOnce(w http.ResponseWriter, r *http.Request) {
 	}
 	action := strings.TrimPrefix(r.URL.Path, "/v1/chatgpt/reset-once/")
 	confirm := action + "-chatgpt-reset-once"
-	contentType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	if err != nil || contentType != "application/json" {
-		writeError(w, http.StatusUnsupportedMediaType, "content-type must be application/json")
+	ack, ok := resetConfirmation(w, r, action, confirm)
+	if !ok {
 		return
 	}
-	if r.Header.Get("X-Usagent-Action") != confirm {
-		writeError(w, http.StatusBadRequest, "missing explicit reset-once action header")
-		return
-	}
-	var req struct {
-		Confirm            string `json:"confirm"`
-		AcknowledgeUnknown bool   `json:"acknowledgeUnknown"`
-	}
-	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid reset-once JSON body")
-		return
-	}
-	if err := decoder.Decode(new(any)); err != io.EOF || req.Confirm != confirm || (action != "cancel" && req.AcknowledgeUnknown) {
-		writeError(w, http.StatusBadRequest, "invalid reset-once confirmation")
-		return
-	}
+	var err error
 	var state model.ChatGPTResetOnce
 	switch action {
 	case "arm":
@@ -88,17 +71,9 @@ func (api API) setChatGPTResetOnce(w http.ResponseWriter, r *http.Request) {
 	case "use-now":
 		state, err = api.App.UseChatGPTResetOnceNow(r.Context(), time.Now())
 	case "cancel":
-		state, err = api.App.CancelChatGPTResetOnce(req.AcknowledgeUnknown, time.Now())
+		state, err = api.App.CancelChatGPTResetOnce(ack, time.Now())
 	}
-	if err != nil {
-		status := http.StatusConflict
-		if !errors.Is(err, app.ErrResetOnceBusy) && state.Status == "" {
-			status = http.StatusBadRequest
-		}
-		writeError(w, status, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, state)
+	writeResetResult(w, state, err)
 }
 
 func (api API) claudeResetOnceStatus(w http.ResponseWriter, r *http.Request) {
@@ -114,14 +89,67 @@ func (api API) setClaudeResetOnce(w http.ResponseWriter, r *http.Request) {
 	}
 	action := strings.TrimPrefix(r.URL.Path, "/v1/claude-code/reset-once/")
 	confirm := action + "-claude-code-reset-once"
+	ack, ok := resetConfirmation(w, r, action, confirm)
+	if !ok {
+		return
+	}
+	var err error
+	var state model.ClaudeResetOnce
+	if action == "arm" {
+		state, err = api.App.ArmClaudeResetOnce(time.Now())
+	} else {
+		state, err = api.App.CancelClaudeResetOnce(ack, time.Now())
+	}
+	writeResetResult(w, state, err)
+}
+
+func (api API) resetAccounts(w http.ResponseWriter, r *http.Request) {
+	if !api.localResetControl(w, r) {
+		return
+	}
+	choices, err := api.App.ResetChoices(r.Context())
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, choices)
+}
+
+func (api API) cliProxyResetOnce(w http.ResponseWriter, r *http.Request) {
+	if !api.localResetControl(w, r) {
+		return
+	}
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil || len(q) != 1 || len(q["account"]) != 1 || strings.TrimSpace(q.Get("account")) == "" {
+		writeError(w, http.StatusBadRequest, "exactly one CLIProxy account is required")
+		return
+	}
+	action := "status"
+	var ack bool
+	if r.Method == http.MethodPost {
+		action = strings.TrimPrefix(r.URL.Path, "/v1/cliproxy/reset-once/")
+		var ok bool
+		ack, ok = resetConfirmation(w, r, action, action+"-cliproxy-reset-once")
+		if !ok {
+			return
+		}
+	}
+	state, err := api.App.CLIProxyResetOnce(r.Context(), action, q.Get("account"), r.Header.Get("X-Usagent-Account-Binding"), ack)
+	writeResetResult(w, state, err)
+}
+
+// resetConfirmation checks both independent confirmations and returns
+// (acknowledgeUnknown, valid).
+func resetConfirmation(w http.ResponseWriter, r *http.Request, action, confirm string) (bool, bool) {
 	contentType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || contentType != "application/json" {
 		writeError(w, http.StatusUnsupportedMediaType, "content-type must be application/json")
-		return
+		return false, false
 	}
 	if r.Header.Get("X-Usagent-Action") != confirm {
 		writeError(w, http.StatusBadRequest, "missing explicit reset-once action header")
-		return
+		return false, false
 	}
 	var req struct {
 		Confirm            string `json:"confirm"`
@@ -131,18 +159,16 @@ func (api API) setClaudeResetOnce(w http.ResponseWriter, r *http.Request) {
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid reset-once JSON body")
-		return
+		return false, false
 	}
 	if err := decoder.Decode(new(any)); err != io.EOF || req.Confirm != confirm || (action != "cancel" && req.AcknowledgeUnknown) {
 		writeError(w, http.StatusBadRequest, "invalid reset-once confirmation")
-		return
+		return false, false
 	}
-	var state model.ClaudeResetOnce
-	if action == "arm" {
-		state, err = api.App.ArmClaudeResetOnce(time.Now())
-	} else {
-		state, err = api.App.CancelClaudeResetOnce(req.AcknowledgeUnknown, time.Now())
-	}
+	return req.AcknowledgeUnknown, true
+}
+
+func writeResetResult(w http.ResponseWriter, state model.ResetOnceState, err error) {
 	if err != nil {
 		status := http.StatusConflict
 		if !errors.Is(err, app.ErrResetOnceBusy) && state.Status == "" {

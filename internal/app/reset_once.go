@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -33,31 +34,34 @@ func (a *App) resetOncePath() string {
 // refreshed locally, but must never resurrect a spent authorization. Every
 // operation reloads under the same cross-process lock, including manual spends.
 func (a *App) lockResetOnce() (func(), error) {
-	if !a.resetMu.TryLock() {
+	return lockResetFile(&a.resetMu, a.resetOncePath())
+}
+
+func lockResetFile(mu *sync.Mutex, path string) (func(), error) {
+	if !mu.TryLock() {
 		return nil, ErrResetOnceBusy
 	}
-	path := a.resetOncePath()
 	if path == "" {
-		return a.resetMu.Unlock, nil
+		return mu.Unlock, nil
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-		a.resetMu.Unlock()
+		mu.Unlock()
 		return nil, err
 	}
 	f, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
-		a.resetMu.Unlock()
+		mu.Unlock()
 		return nil, err
 	}
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		_ = f.Close()
-		a.resetMu.Unlock()
+		mu.Unlock()
 		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
 			return nil, ErrResetOnceBusy
 		}
 		return nil, err
 	}
-	return func() { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN); _ = f.Close(); a.resetMu.Unlock() }, nil
+	return func() { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN); _ = f.Close(); mu.Unlock() }, nil
 }
 
 func (a *App) readResetOnce() (model.ChatGPTResetOnce, error) {
@@ -77,23 +81,30 @@ func (a *App) readResetOnce() (model.ChatGPTResetOnce, error) {
 	if err := json.Unmarshal(b, &s); err != nil {
 		return off, err
 	}
+	if err := validateResetOnce(s); err != nil {
+		return off, err
+	}
+	return s, nil
+}
+
+func validateResetOnce(s model.ResetOnceState) error {
 	if s.Version != 1 {
-		return off, errors.New("invalid reset-once state version")
+		return errors.New("invalid reset-once state version")
 	}
 	switch s.Status {
 	case "armed":
 		if s.AccountID == "" || s.ArmedAt <= 0 || s.CreditID != "" || s.RedeemRequestID != "" {
-			return off, errors.New("invalid armed reset-once state")
+			return errors.New("invalid armed reset-once state")
 		}
 	case "unknown", "consumed":
 		if s.AccountID == "" || s.CreditID == "" || s.RedeemRequestID == "" {
-			return off, errors.New("invalid reset-once redemption state")
+			return errors.New("invalid reset-once redemption state")
 		}
 	case "off", "cancelled", "failed":
 	default:
-		return off, errors.New("invalid reset-once status")
+		return errors.New("invalid reset-once status")
 	}
-	return s, nil
+	return nil
 }
 
 func (a *App) saveResetOnce(s model.ChatGPTResetOnce) error {

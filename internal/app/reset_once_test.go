@@ -48,6 +48,8 @@ func newResetFixture(t *testing.T) *resetFixture {
  {"id":"unknown-expiry","status":"available"},
  {"id":"early","status":"available","expires_at":"2099-01-01T00:00:00Z"}]}`)
 	f.consumeBody.Store(`{"windows_reset":2,"code":"reset","redeemed_at":"2026-06-13T13:12:31Z"}`)
+	// A dropped connection can outlive the fixture's current App instance.
+	statePath := filepath.Join(t.TempDir(), "snapshot.json")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer fake-token" || r.Header.Get("ChatGPT-Account-Id") != "account-a" {
 			t.Errorf("unexpected credentials on %s", r.URL.Path)
@@ -81,7 +83,7 @@ func newResetFixture(t *testing.T) *resetFixture {
 			}
 			// This assertion runs at the external side-effect boundary: intent MUST
 			// already be durable, with exactly the ID sent on the wire.
-			saved, err := os.ReadFile(f.app.resetOncePath())
+			saved, err := os.ReadFile(statePath + ".reset-once.json")
 			var state model.ChatGPTResetOnce
 			if err != nil || json.Unmarshal(saved, &state) != nil || state.Status != "unknown" || state.CreditID != req["credit_id"] || state.RedeemRequestID != req["redeem_request_id"] || state.RedeemRequestID == "" {
 				t.Errorf("redemption before durable claim: %s err=%v req=%v", saved, err, req)
@@ -109,7 +111,7 @@ func newResetFixture(t *testing.T) *resetFixture {
 	}))
 	t.Cleanup(srv.Close)
 	cfg := config.Default()
-	cfg.Server.StatePath = filepath.Join(t.TempDir(), "snapshot.json")
+	cfg.Server.StatePath = statePath
 	cfg.Providers.ChatGPT = config.ChatGPTConfig{Enabled: true, AuthPath: filepath.Join(t.TempDir(), "auth.json"), EndpointURL: srv.URL + "/usage", ResetCreditsEndpointURL: srv.URL + "/credits", ResetConsumeEndpointURL: srv.URL + "/consume", RefreshMs: 1000, StaleMs: 2000}
 	if err := os.WriteFile(cfg.Providers.ChatGPT.AuthPath, []byte(`{"tokens":{"access_token":"fake-token","account_id":"account-a"}}`), 0600); err != nil {
 		t.Fatal(err)

@@ -15,7 +15,7 @@
           pname = "usagent";
           inherit version;
           src = ./.;
-          vendorHash = "sha256-g7tMp2rWtAoWlx8NrWcwcKJpw7DFMtJzH5OLG8fsWlU=";
+          vendorHash = "sha256-A7yYNlZQHWicgWnVtq/sOGwn6uvm32T/u7gM8dYfLCg=";
           subPackages = [ "cmd/usagent" ];
           ldflags = [ "-s" "-w" ];
           meta = {

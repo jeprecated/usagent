@@ -19,18 +19,18 @@ import (
 
 // Upstream requests mirror the CLIProxyAPI Management Center quota page.
 
+func claudeHeaders() map[string]string {
+	return map[string]string{
+		"Authorization":     "Bearer $TOKEN$",
+		"anthropic-beta":    "oauth-2025-04-20",
+		"anthropic-version": "2023-06-01",
+		"Accept":            "application/json",
+		"User-Agent":        config.DefaultClaudeOAuthUserAgent,
+	}
+}
+
 func (p *Provider) fetchClaude(ctx context.Context, key string, a account, now time.Time) ([]model.QuotaItem, error) {
-	body, err := p.upstream(ctx, key, a, upstreamRequest{
-		label: "claude oauth usage", method: http.MethodGet,
-		url: claude.UsageURL("https://api.anthropic.com/api/oauth/usage"),
-		header: map[string]string{
-			"Authorization":     "Bearer $TOKEN$",
-			"anthropic-beta":    "oauth-2025-04-20",
-			"anthropic-version": "2023-06-01",
-			"Accept":            "application/json",
-			"User-Agent":        config.DefaultClaudeOAuthUserAgent,
-		},
-	})
+	body, err := p.upstream(ctx, key, a, usageRequest(a))
 	if err != nil {
 		return nil, err
 	}
@@ -41,12 +41,29 @@ func (p *Provider) fetchClaude(ctx context.Context, key string, a account, now t
 	return adopt(a, items, "claude-code-", "Claude"), nil
 }
 
-func (p *Provider) fetchCodex(ctx context.Context, key string, a account, now time.Time) ([]model.QuotaItem, error) {
+const codexCreditsURL = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits"
+
+func codexHeaders(a account) map[string]string {
 	header := map[string]string{"Authorization": "Bearer $TOKEN$", "Accept": "application/json", "User-Agent": "usagent/0.1"}
 	if id := strings.TrimSpace(a.IDToken.ChatGPTAccountID); id != "" {
 		header["chatgpt-account-id"] = id
 	}
-	body, err := p.upstream(ctx, key, a, upstreamRequest{label: "codex usage", method: http.MethodGet, url: "https://chatgpt.com/backend-api/wham/usage", header: header})
+	return header
+}
+
+func usageRequest(a account) upstreamRequest {
+	if a.kind == "claude" {
+		return upstreamRequest{label: "claude oauth usage", method: http.MethodGet, url: claude.UsageURL("https://api.anthropic.com/api/oauth/usage"), header: claudeHeaders()}
+	}
+	return upstreamRequest{label: "codex usage", method: http.MethodGet, url: "https://chatgpt.com/backend-api/wham/usage", header: codexHeaders(a)}
+}
+
+func codexCreditsRequest(a account) upstreamRequest {
+	return upstreamRequest{label: "codex reset credits", method: http.MethodGet, url: codexCreditsURL, header: codexHeaders(a)}
+}
+
+func (p *Provider) fetchCodex(ctx context.Context, key string, a account, now time.Time) ([]model.QuotaItem, error) {
+	body, err := p.upstream(ctx, key, a, usageRequest(a))
 	if err != nil {
 		return nil, err
 	}
@@ -60,7 +77,7 @@ func (p *Provider) fetchCodex(ctx context.Context, key string, a account, now ti
 		if items[i].Window.ID != "resetCredits" || items[i].Remaining <= 0 {
 			continue
 		}
-		listing, err := p.upstream(ctx, key, a, upstreamRequest{label: "codex reset credits", method: http.MethodGet, url: "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits", header: header})
+		listing, err := p.upstream(ctx, key, a, codexCreditsRequest(a))
 		if err == nil {
 			items[i].ExpiresAt, _ = chatgpt.ResetCreditsExpiry(listing, now)
 		}

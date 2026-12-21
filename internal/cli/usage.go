@@ -336,11 +336,8 @@ func FormatUsageWithColor(usage model.Usage, color bool) string {
 	}
 	if len(rows) == 0 {
 		text := "No providers configured.\n"
-		if usage.ChatGPTResetOnce != nil {
-			text += formatResetOnce(*usage.ChatGPTResetOnce) + "\n"
-		}
-		if usage.ClaudeResetOnce != nil {
-			text += formatResetOnceLabel("Claude", *usage.ClaudeResetOnce) + "\n"
+		for _, line := range resetOnceLines(usage) {
+			text += line + "\n"
 		}
 		return text
 	}
@@ -372,11 +369,8 @@ func FormatUsageWithColor(usage model.Usage, color bool) string {
 		}, "  ")
 		lines = append(lines, strings.TrimRight(line, " "))
 	}
-	if usage.ChatGPTResetOnce != nil {
-		lines = append(lines, "", formatResetOnce(*usage.ChatGPTResetOnce))
-	}
-	if usage.ClaudeResetOnce != nil {
-		lines = append(lines, "", formatResetOnceLabel("Claude", *usage.ClaudeResetOnce))
+	for _, line := range resetOnceLines(usage) {
+		lines = append(lines, "", line)
 	}
 	return strings.Join(lines, "\n") + "\n"
 }
@@ -544,4 +538,18 @@ func formatNumber(v float64) string {
 		return fmt.Sprintf("%.0f", v)
 	}
 	return fmt.Sprintf("%.2f", v)
+}
+
+func resetOnceLines(usage model.Usage) []string {
+	var lines []string
+	if usage.ChatGPTResetOnce != nil {
+		lines = append(lines, formatResetOnce(*usage.ChatGPTResetOnce))
+	}
+	if usage.ClaudeResetOnce != nil {
+		lines = append(lines, formatResetOnceLabel("Claude", *usage.ClaudeResetOnce))
+	}
+	for _, r := range usage.CLIProxyResetOnce {
+		lines = append(lines, formatResetOnceLabel(strings.TrimSpace("CLIProxy "+r.Label), model.ResetOnceState{Status: r.Status, Message: r.Message}))
+	}
+	return lines
 }

@@ -111,13 +111,10 @@ func (p *Provider) Fetch(ctx context.Context, now time.Time) (providers.Result, 
 	if err != nil {
 		return providers.Result{}, err
 	}
-	var listing struct {
-		Files []credential `json:"files"`
-	}
-	if result, err := p.management(ctx, key, http.MethodGet, "/credentials", nil, &listing, now); err != nil {
+	accounts, result, err := p.listAccounts(ctx, key, now)
+	if err != nil {
 		return result, err
 	}
-	accounts := selectAccounts(listing.Files)
 	if len(accounts) == 0 {
 		return providers.Result{}, errors.New("cliproxy has no enabled subscription accounts with readable quota")
 	}
@@ -181,6 +178,16 @@ func (p *Provider) fetchAccount(ctx context.Context, key string, a account, now 
 		return p.fetchXAI(ctx, key, a, now)
 	}
 	return nil, fmt.Errorf("unsupported account type %q", a.kind)
+}
+
+func (p *Provider) listAccounts(ctx context.Context, key string, now time.Time) ([]account, providers.Result, error) {
+	var listing struct {
+		Files []credential `json:"files"`
+	}
+	if result, err := p.management(ctx, key, http.MethodGet, "/credentials", nil, &listing, now); err != nil {
+		return nil, result, err
+	}
+	return selectAccounts(listing.Files), providers.Result{}, nil
 }
 
 func selectAccounts(files []credential) []account {

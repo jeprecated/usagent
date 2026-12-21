@@ -131,3 +131,58 @@ func TestResetOnceAPIRejectsUnsafeRequests(t *testing.T) {
 		}
 	})
 }
+
+func TestCLIProxyResetControlRequiresOneAccountAndLocalConfirmation(t *testing.T) {
+	a, h := resetAPI(t)
+	for _, tc := range []struct {
+		query  string
+		header string
+		remote bool
+		want   int
+	}{
+		{"account=work", "cancel-cliproxy-reset-once", false, 200},
+		{"", "cancel-cliproxy-reset-once", false, 400},
+		{"account=work&account=home", "cancel-cliproxy-reset-once", false, 400},
+		{"account=work", "cancel-chatgpt-reset-once", false, 400},
+		{"account=work", "cancel-cliproxy-reset-once", true, 403},
+	} {
+		r := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/v1/cliproxy/reset-once/cancel?"+tc.query, strings.NewReader(`{"confirm":"cancel-cliproxy-reset-once"}`))
+		r.RemoteAddr = "127.0.0.1:1234"
+		if tc.remote {
+			r.RemoteAddr = "192.0.2.1:1234"
+		}
+		r.Header.Set("X-Usagent-Action", tc.header)
+		r.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, r)
+		if rec.Code != tc.want {
+			t.Errorf("%+v: %d %s", tc, rec.Code, rec.Body.String())
+		}
+	}
+	if a.ChatGPTResetOnceStatus().Status != "off" {
+		t.Fatal("CLIProxy control changed the native provider")
+	}
+}
+
+func TestResetAccountListIsLoopbackOnly(t *testing.T) {
+	_, h := resetAPI(t)
+	for _, tc := range []struct {
+		peer, origin string
+		want         int
+	}{
+		{"127.0.0.1:1234", "", 200},
+		{"127.0.0.1:1234", "https://example.org", 403},
+		{"192.0.2.1:1234", "", 403},
+	} {
+		r := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/v1/reset-once/accounts", nil)
+		r.RemoteAddr = tc.peer
+		if tc.origin != "" {
+			r.Header.Set("Origin", tc.origin)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, r)
+		if rec.Code != tc.want {
+			t.Errorf("%+v: %d %s", tc, rec.Code, rec.Body.String())
+		}
+	}
+}

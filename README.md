@@ -211,6 +211,10 @@ it intentionally starts a new event stream, not a continuation of old IDs.
 - `GET /v1/claude-code/reset-once`
 - `POST /v1/claude-code/reset-once/arm`
 - `POST /v1/claude-code/reset-once/cancel`
+- `GET /v1/reset-once/accounts` (loopback only, for the interactive picker)
+- `GET /v1/cliproxy/reset-once?account=<name-or-index>`
+- `POST /v1/cliproxy/reset-once/arm?account=<name-or-index>`
+- `POST /v1/cliproxy/reset-once/cancel?account=<name-or-index>`
 
 `/v1/config/raw` is intentionally not exposed. The usage/provider endpoints read the current cached snapshot; provider APIs are called only by the refresh coordinator. `GET /v1/usage/analysis` is cached-only: it derives per-item percent remaining, reset/window timing, inferred pace, pressure, projected exhaustion, confidence, and caveats from the current `/v1/usage` snapshot without refreshing providers. `GET /v1/expiring-usage` is also cached-only: it derives likely "use it or lose it" quota opportunities from the current `/v1/usage` snapshot and supports `within`/`withinMs`, `minimumRemainingPercent`, `providers`, `tiers`/`tier`, `tags`/`tag`, and `includeLowConfidence` query filters. Tier filters match provider or model tiers; tag filters use any matching provider/model tag. `GET /v1/recommendations/provider` supports the same cached-only `providers`, `tiers`/`tier`, `tags`/`tag`, `minimumRemainingPercent`, and `unit` filters. Expiring-usage responses separate raw reset-bound unused quota from actionable waste: `rawEstimatedWastedAmount`/`rawEstimatedWastedPercent` show the simple amount likely to reset unused, while `actionableWasteAmount`/`actionableWastePercent` are adjusted by history and overlapping parent windows. The legacy `estimatedWastedAmount` fields remain as raw estimated unused quota for compatibility, but opportunity scoring and CLI wording use actionable waste when available. For example, a 5h ChatGPT bucket may show 75% raw expiring unused, but only 18.75% actionable waste when a fresh weekly/monthly parent has enough future 5h resets to satisfy forecast demand. `GET /v1/resets` returns a reset calendar sorted by reset time, and `GET /v1/availability` returns conservative provider-level availability with blockers, constraints, and next likely improvement times. See [`docs/RATE_LIMITING.md`](docs/RATE_LIMITING.md) for provider polling minimums and retry-header handling, [`docs/CHATGPT_RESET_CREDITS.md`](docs/CHATGPT_RESET_CREDITS.md) for ChatGPT/Codex reset banking, and [`docs/CLAUDE_RESET_CREDITS.md`](docs/CLAUDE_RESET_CREDITS.md) for Claude Code banked resets.
 
@@ -280,7 +284,7 @@ Anthropic Console/API prepaid credits are separate from Claude subscription extr
 
 Disabled credentials, API-key credentials and other provider types are skipped. A failing account appears as its own error row while the other accounts keep updating.
 
-Items belong to the single `cliproxy` provider, which adds itself to the usage view. Account names are masked (`j***@example.com`) because the daemon has no read authentication; set a credential note in CLIProxyAPI to show a chosen name instead. Banked-reset items carry `expiresAt`, when the soonest reset expires; Codex accounts with banked resets need one extra credit-listing request for it. When CLIProxyAPI reports subscription billing deadlines on a credential (`subscription_ends_at`, `cancels_at`, `will_renew`, `subscription_renews_at`, `effective_deadline`), usagent propagates them onto that account's items (`subscriptionEndsAt`, `cancelsAt`, `willRenew`, `subscriptionRenewsAt`, `effectiveDeadline`, omitting absent fields) and honors active subscription deadlines in usage analysis and expiring-usage scoring. Reset redemption stays with the built-in `claudeOAuth`/`chatgpt` providers.
+Items belong to the single `cliproxy` provider, which adds itself to the usage view. Account names are masked (`j***@example.com`) because the daemon has no read authentication; set a credential note in CLIProxyAPI to show a chosen name instead. Banked-reset items carry `expiresAt`, when the soonest reset expires; Codex accounts with banked resets need one extra credit-listing request for it. When CLIProxyAPI reports subscription billing deadlines on a credential (`subscription_ends_at`, `cancels_at`, `will_renew`, `subscription_renews_at`, `effective_deadline`), usagent propagates them onto that account's items (`subscriptionEndsAt`, `cancelsAt`, `willRenew`, `subscriptionRenewsAt`, `effectiveDeadline`, omitting absent fields) and honors active subscription deadlines in usage analysis and expiring-usage scoring. See [One reset per CLIProxy account](#one-reset-per-cliproxy-account) for Codex and Claude redemption.
 
 The management key can read every CLIProxyAPI client key, so keep it in the runtime environment (`CLIPROXY_MANAGEMENT_KEY` by default) or a `managementKeyFile`. `baseUrl` must be HTTPS unless it is loopback. A rejected key backs off for an hour, because CLIProxyAPI bans clients after repeated failed logins.
 
@@ -292,6 +296,31 @@ providers:
     managementKeyEnv: "CLIPROXY_MANAGEMENT_KEY"
     # managementKeyFile: "${XDG_RUNTIME_DIR}/agenix/cliproxyapi-management-key"
 ```
+
+### One reset per CLIProxy account
+
+In a terminal, run `usagent reset-once arm`, `status`, or `cancel` to choose among the daemon’s accounts. Use **↑/↓** or **j/k** to move, **Enter** to select, and **Esc** or **q** to quit without changing anything. With only one eligible account the command proceeds immediately. Add `--provider cliproxy` to restrict the list to CLIProxy.
+
+The picker shows cached weekly quota left, weekly reset credits and the saved reset status. A dash means no fresh value is available. The daemon checks live usage before spending.
+
+To skip the picker, use the account name shown in `usagent usage` or the exact CLIProxy `auth_index`. CLIProxy commands require `--account` with `--json` or redirected input or output. Without a provider or account, noninteractive commands still default to ChatGPT. The `--account` option implies `--provider cliproxy`. The running daemon and CLI must both support this option. Only the CLIProxy provider needs to be enabled.
+
+```sh
+usagent reset-once arm --account Work
+usagent reset-once arm --account Personal
+usagent reset-once status --account Work
+usagent reset-once cancel --account Personal
+```
+
+**Arming can spend a credit immediately**, including in scripts. The daemon checks live account-wide weekly usage twice before redeeming. At 100% used, it spends the earliest-expiring eligible reset and disarms. Otherwise it stays armed across daemon restarts and checks on normal CLIProxy refreshes. A 5h limit or a model-specific limit cannot trigger redemption. Claude Fable grants are skipped. If the weekly limit is exhausted with no eligible credit, the account disarms with status `failed`.
+
+Each authorization is bound to the credential index and the ChatGPT account ID or Claude organization UUID. Ambiguous names are rejected. Repeated arms of an armed account recheck usage without stacking credits. `usagent usage` shows each saved status. Status and cancellation also work with the stored name or index while CLIProxy is offline.
+
+After a timeout, check status before trying again. An `unknown` outcome blocks another spend. Verify the credit and quota with the provider before running `usagent reset-once cancel --account Work --acknowledge-unknown`. This clears the block without arming another reset.
+
+The HTTP controls require a direct loopback connection and exactly one URL-encoded `account` parameter. For POST, send `Content-Type: application/json` and set both the `X-Usagent-Action` header and the JSON `confirm` field to `arm-cliproxy-reset-once` or `cancel-cliproxy-reset-once`. Cancellation accepts `acknowledgeUnknown: true` after manual verification.
+
+### Other providers
 
 z.ai usage is fetched from `GET https://api.z.ai/api/monitor/usage/quota/limit` when `providers.zAi.enabled=true`. Provide `ZAI_API_KEY` (fallback `GLM_API_KEY`) or override auth/header settings for compatible endpoints:
 

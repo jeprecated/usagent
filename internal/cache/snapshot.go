@@ -193,6 +193,16 @@ func (s *Store) Snapshot(now time.Time, providerOrder []model.Provider) Snapshot
 	return out
 }
 
+// RequestRefresh schedules a new snapshot after a confirmed quota change.
+func (s *Store) RequestRefresh(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if ps, ok := s.snap.Providers[id]; ok {
+		ps.NextRefreshAt = 0
+		s.snap.Providers[id] = ps
+	}
+}
+
 func (s *Store) NeedsRefresh(id string, now time.Time) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()

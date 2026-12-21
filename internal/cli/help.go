@@ -61,7 +61,7 @@ Usage:
 Commands:
   usage, status  Show current quota (default)
   expiring       Show quota likely to expire unused
-  reset-once     Arm/cancel one ChatGPT or Claude reset at weekly exhaustion
+  reset-once     Arm/cancel one weekly reset for ChatGPT, Claude or a CLIProxy account
   notify         Watch for quota replenishments with sticky desktop alerts
   mcp            Start the stdio MCP server
   serve          Start the HTTP daemon
@@ -142,6 +142,19 @@ Usage:
   usagent reset-once status [options]
   usagent reset-once cancel [options]
 
+In a terminal, choose an account with ↑/↓ or j/k, then press Enter.
+Esc or q exits without changes. A single account is selected automatically.
+Use --provider cliproxy to limit the list to CLIProxy accounts.
+
+CLIProxy accounts:
+  usagent reset-once arm --account NAME
+  usagent reset-once status --account NAME
+  usagent reset-once cancel --account NAME
+
+--account selects one CLIProxy Codex or Claude account by display name or
+auth_index. Arming immediately checks weekly usage and spends one eligible
+reset if already exhausted. Otherwise the account stays armed until exhaustion.
+
 Uses the earliest-expiring eligible credit, then disarms. Repeated arm commands
 never stack credits. Authorization survives daemon restarts. Only the running
 daemon can redeem automatically; local usage refreshes never spend. Control it
@@ -153,13 +166,14 @@ explicitly request the same immediate check. No recurring-auto-reset config
 or allowResetConsume change is needed. Provider toggles are independent.
 
 Options:
-  --provider NAME        chatgpt (default) or claude-code
+  --provider NAME        chatgpt (default in scripts), claude-code or cliproxy
+  --account NAME         Skip the picker (required for CLIProxy scripts/JSON)
   --now                  ChatGPT arm: run a fresh spend check immediately
   --config PATH          YAML config file
   --daemon-url URL       Local daemon HTTP(S) origin (no remote/fallback)
   --host HOST            Loopback daemon host
   --port PORT            Daemon port
-  --timeout DURATION     Request timeout (default 10s)
+  --timeout DURATION     Request timeout (default 10s, CLIProxy arm 40s)
   --json                 Print JSON state
   --acknowledge-unknown  Cancel only: acknowledge a manually reconciled outcome
   -h, --help             Show this help

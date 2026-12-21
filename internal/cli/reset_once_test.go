@@ -43,6 +43,8 @@ func TestResetOnceArmOffersImmediateUseOnlyWithConfirmation(t *testing.T) {
 			var posts atomic.Int32
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
+				case "/v1/reset-once/accounts":
+					fmt.Fprint(w, `[{"provider":"chatgpt","label":"ChatGPT (direct)","status":"off"}]`)
 				case "/v1/usage":
 					fmt.Fprintf(w, `{"quotaItems":[{"provider":"chatgpt","window":{"id":"weekly"},"state":"fresh","remaining":0,"refresh":{"staleAt":%d}}]}`, time.Now().Add(time.Hour).UnixMilli())
 				case "/v1/chatgpt/reset-once/arm":

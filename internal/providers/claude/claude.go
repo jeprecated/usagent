@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"net/url"
@@ -257,6 +258,23 @@ func (p *Provider) ListResetCredits(ctx context.Context, now time.Time) (model.C
 	if err != nil {
 		return model.ClaudeResetCreditsResponse{}, err
 	}
+	return resetCredits(payload, now)
+}
+
+// ResetUsageJSON checks the raw account-wide limit and weekly grant inventory.
+func ResetUsageJSON(body []byte, now time.Time) (bool, model.ClaudeResetCreditsResponse, error) {
+	var payload usagePayload
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return false, model.ClaudeResetCreditsResponse{}, err
+	}
+	if !weeklyExhausted(payload, now) {
+		return false, model.ClaudeResetCreditsResponse{}, nil
+	}
+	credits, err := resetCredits(payload, now)
+	return true, credits, err
+}
+
+func resetCredits(payload usagePayload, now time.Time) (model.ClaudeResetCreditsResponse, error) {
 	if resetSurfaceRejected(payload.CedarEmber) {
 		return model.ClaudeResetCreditsResponse{}, errors.New("claude reset credits unavailable: API rejected client surface; check providers.claudeOAuth.userAgent")
 	}
@@ -318,8 +336,12 @@ func (p *Provider) ConsumeResetCredit(ctx context.Context, creditID, redeemReque
 		retry := ratelimit.AnthropicRetryAfter(resp.Header, now)
 		return model.ClaudeResetConsumeResponse{}, providers.HTTPStatusError("claude consume reset credit", resp.StatusCode, retry, resp.Body)
 	}
+	return DecodeResetConsumption(resp.Body, creditID, redeemRequestID, now)
+}
+
+func DecodeResetConsumption(r io.Reader, creditID, redeemRequestID string, now time.Time) (model.ClaudeResetConsumeResponse, error) {
 	var payload cedarClaimPayload
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+	if err := json.NewDecoder(r).Decode(&payload); err != nil {
 		return model.ClaudeResetConsumeResponse{}, err
 	}
 	if !consumeConfirmed(payload) {
