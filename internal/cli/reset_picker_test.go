@@ -78,7 +78,7 @@ func TestResetPickerBlocksReplacement(t *testing.T) {
 			continue
 		}
 		f.changed.Store(true)
-		_, err = f.daemon.CLIProxyResetOnce(context.Background(), "arm", row.Account, row.Binding, false)
+		_, err = f.daemon.CLIProxyResetOnce(context.Background(), "arm", row.Account, row.Binding, false, 0)
 		if err == nil || f.ojChecks.Load() != 0 {
 			t.Fatal("stale selection was used")
 		}

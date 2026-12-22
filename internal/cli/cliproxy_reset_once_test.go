@@ -29,6 +29,9 @@ type resetProxy struct {
 	daemon     *app.App
 	server     *httptest.Server
 
+	codexExpiry      atomic.Value
+	claudeExpiry     atomic.Value
+	limitOnly        atomic.Bool
 	exhausted        atomic.Bool
 	recovered        atomic.Bool
 	changed          atomic.Bool
@@ -124,6 +127,9 @@ func (f *resetProxy) serve(w http.ResponseWriter, r *http.Request) {
 		body = fmt.Sprintf(`{"rate_limit":{"primary_window":{"used_percent":100,"limit_window_seconds":18000,"reset_after_seconds":3600},"secondary_window":{"used_percent":%d,"limit_window_seconds":604800,"reset_after_seconds":3600}}}`, used)
 	case call.URL == "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits":
 		body = `{"available_count":2,"credits":[{"id":"later","status":"available","expires_at":"2099-12-01T00:00:00Z"},{"id":"first","status":"available","expires_at":"2099-01-01T00:00:00Z"}]}`
+		if expiry := f.codexExpiry.Load(); expiry != nil {
+			body = strings.Replace(body, "2099-01-01T00:00:00Z", expiry.(string), 1)
+		}
 		if f.replaceOnListing.Load() {
 			f.changed.Store(true)
 		}
@@ -137,7 +143,12 @@ func (f *resetProxy) serve(w http.ResponseWriter, r *http.Request) {
 		if !f.fableOnly.Load() {
 			grants += `,{"id":"weekly","resets_left":1,"usable_now":true,"clears":["seven_day"],"ends_at":"2099-12-01T00:00:00Z"}`
 		}
-		body = fmt.Sprintf(`{"seven_day":{"utilization":100,"resets_at":"2099-10-01T00:00:00Z"},"cedar_ember":{"grants":[%s]}}`, grants)
+		used := 100
+		if expiry := f.claudeExpiry.Load(); expiry != nil {
+			used = 55
+			grants = strings.Replace(grants, `"ends_at":"2099-12-01T00:00:00Z"`, fmt.Sprintf(`"ends_at":%q,"use_requires_limit":%t`, expiry, f.limitOnly.Load()), 1)
+		}
+		body = fmt.Sprintf(`{"seven_day":{"utilization":%d,"resets_at":"2099-10-01T00:00:00Z"},"cedar_ember":{"eligible":true,"grants":[%s]}}`, used, grants)
 	case call.Method == "POST":
 		var payload map[string]string
 		if json.Unmarshal([]byte(call.Data), &payload) != nil || call.Header["Content-Type"] != "application/json" {
@@ -164,7 +175,7 @@ func (f *resetProxy) serve(w http.ResponseWriter, r *http.Request) {
 			}
 			body = `{"code":"reset","windows_reset":2,"credit":{"id":"first","redeemed_at":"2026-01-01T00:00:00Z"}}`
 		}
-		state, err := f.daemon.CLIProxyResetOnce(r.Context(), "status", call.Index, "", false)
+		state, err := f.daemon.CLIProxyResetOnce(r.Context(), "status", call.Index, "", false, 0)
 		if err != nil || state.Status != "unknown" || request == "" || state.RedeemRequestID != request || state.CreditID != id {
 			f.t.Errorf("no durable claim before POST: %#v %v", state, err)
 		}
@@ -326,5 +337,73 @@ func TestCLIProxyRevalidatesBeforeSpending(t *testing.T) {
 	f.want("status", "OJ", "failed")
 	if f.ojPosts.Load() != 0 {
 		t.Fatal("spent after credential change")
+	}
+}
+
+func TestCLIProxyBeforeExpiry(t *testing.T) {
+	f := newResetProxy(t)
+	// Fixed inventory for status, then simulate the provider shortening expiry.
+	f.claudeExpiry.Store("2099-06-25T07:59:00Z")
+	f.want("arm", "Claude & Co", "armed", "--before-expiry")
+	f.want("arm", "OSD", "armed", "--before-expiry", "--expiry-lead", "35m")
+	f.server.Close()
+	f.start()
+	for _, tc := range []struct {
+		account, expiry string
+		lead            time.Duration
+	}{
+		{"idx-3", "2099-06-25T07:59:00Z", 20 * time.Minute},
+		{"OSD", "2099-01-01T00:00:00Z", 35 * time.Minute},
+	} {
+		out, err := f.run("status", "--account", tc.account, "--json")
+		var state model.ResetOnceState
+		expires, _ := time.Parse(time.RFC3339, tc.expiry)
+		if err != nil || json.Unmarshal([]byte(out), &state) != nil || state.Status != "armed" || state.ExpiryLeadMs != tc.lead.Milliseconds() || state.CreditExpiresAt != expires.UnixMilli() || state.ExpiryTriggerAt != expires.Add(-tc.lead).UnixMilli() {
+			t.Fatalf("bad deadline %s %v", out, err)
+		}
+		out, err = f.run("status", "--account", tc.account)
+		if err != nil || !strings.Contains(out, "zero remaining weekly quota") || !strings.Contains(out, expires.Local().Format(time.RFC3339)) {
+			t.Fatalf("bad status %s %v", out, err)
+		}
+	}
+	if _, err := f.run("arm", "--account", "OSD", "--before-expiry"); err == nil {
+		t.Fatal("changed the lead of an active authorization")
+	}
+	soon := time.Now().Add(10 * time.Minute).UTC().Format(time.RFC3339)
+	f.codexExpiry.Store(soon)
+	f.claudeExpiry.Store(soon)
+	f.limitOnly.Store(true)
+	refreshProxy(f.daemon)
+	f.want("status", "OSD", "consumed")
+	f.want("status", "Claude & Co", "armed")
+	if f.ojPosts.Load() != 0 || f.osdPosts.Load() != 1 || f.claudePosts.Load() != 0 {
+		t.Fatal("spent on the wrong account or spent a limit-only grant early")
+	}
+	f.limitOnly.Store(false)
+	refreshProxy(f.daemon)
+	refreshProxy(f.daemon)
+	f.want("status", "Claude & Co", "consumed")
+	if f.ojPosts.Load() != 0 || f.osdPosts.Load() != 1 || f.claudePosts.Load() != 1 {
+		t.Fatal("expected one spend on each armed account")
+	}
+}
+
+func TestCLIProxyBeforeExpiryImmediateAndUnknown(t *testing.T) {
+	f := newResetProxy(t)
+	soon := time.Now().Add(10 * time.Minute).UTC().Format(time.RFC3339)
+	f.claudeExpiry.Store(soon)
+	f.codexExpiry.Store(soon)
+	f.want("arm", "idx-3", "consumed", "--before-expiry")
+	f.uncertain.Store(true)
+	if _, err := f.run("arm", "--account", "OSD", "--before-expiry"); err == nil {
+		t.Fatal("accepted uncertain response")
+	}
+	f.server.Close()
+	f.start()
+	f.exhausted.Store(true)
+	refreshProxy(f.daemon)
+	f.want("status", "idx-2", "unknown")
+	if _, err := f.run("arm", "--account", "OSD", "--before-expiry"); err == nil || f.osdPosts.Load() != 1 || f.claudePosts.Load() != 1 {
+		t.Fatal("retried uncertain response")
 	}
 }

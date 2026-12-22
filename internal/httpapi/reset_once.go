@@ -59,7 +59,7 @@ func (api API) setChatGPTResetOnce(w http.ResponseWriter, r *http.Request) {
 	}
 	action := strings.TrimPrefix(r.URL.Path, "/v1/chatgpt/reset-once/")
 	confirm := action + "-chatgpt-reset-once"
-	ack, ok := resetConfirmation(w, r, action, confirm)
+	ack, leadMs, ok := resetConfirmation(w, r, action, confirm)
 	if !ok {
 		return
 	}
@@ -67,7 +67,7 @@ func (api API) setChatGPTResetOnce(w http.ResponseWriter, r *http.Request) {
 	var state model.ChatGPTResetOnce
 	switch action {
 	case "arm":
-		state, err = api.App.ArmChatGPTResetOnce(time.Now())
+		state, err = api.App.ArmChatGPTResetOnce(time.Now(), leadMs)
 	case "use-now":
 		state, err = api.App.UseChatGPTResetOnceNow(r.Context(), time.Now())
 	case "cancel":
@@ -89,14 +89,14 @@ func (api API) setClaudeResetOnce(w http.ResponseWriter, r *http.Request) {
 	}
 	action := strings.TrimPrefix(r.URL.Path, "/v1/claude-code/reset-once/")
 	confirm := action + "-claude-code-reset-once"
-	ack, ok := resetConfirmation(w, r, action, confirm)
+	ack, leadMs, ok := resetConfirmation(w, r, action, confirm)
 	if !ok {
 		return
 	}
 	var err error
 	var state model.ClaudeResetOnce
 	if action == "arm" {
-		state, err = api.App.ArmClaudeResetOnce(time.Now())
+		state, err = api.App.ArmClaudeResetOnce(time.Now(), leadMs)
 	} else {
 		state, err = api.App.CancelClaudeResetOnce(ack, time.Now())
 	}
@@ -127,45 +127,50 @@ func (api API) cliProxyResetOnce(w http.ResponseWriter, r *http.Request) {
 	}
 	action := "status"
 	var ack bool
+	var leadMs int64
 	if r.Method == http.MethodPost {
 		action = strings.TrimPrefix(r.URL.Path, "/v1/cliproxy/reset-once/")
 		var ok bool
-		ack, ok = resetConfirmation(w, r, action, action+"-cliproxy-reset-once")
+		ack, leadMs, ok = resetConfirmation(w, r, action, action+"-cliproxy-reset-once")
 		if !ok {
 			return
 		}
 	}
-	state, err := api.App.CLIProxyResetOnce(r.Context(), action, q.Get("account"), r.Header.Get("X-Usagent-Account-Binding"), ack)
+	state, err := api.App.CLIProxyResetOnce(r.Context(), action, q.Get("account"), r.Header.Get("X-Usagent-Account-Binding"), ack, leadMs)
 	writeResetResult(w, state, err)
 }
 
 // resetConfirmation checks both independent confirmations and returns
-// (acknowledgeUnknown, valid).
-func resetConfirmation(w http.ResponseWriter, r *http.Request, action, confirm string) (bool, bool) {
+// (acknowledgeUnknown, expiryLeadMs, valid).
+func resetConfirmation(w http.ResponseWriter, r *http.Request, action, confirm string) (bool, int64, bool) {
 	contentType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || contentType != "application/json" {
 		writeError(w, http.StatusUnsupportedMediaType, "content-type must be application/json")
-		return false, false
+		return false, 0, false
 	}
 	if r.Header.Get("X-Usagent-Action") != confirm {
 		writeError(w, http.StatusBadRequest, "missing explicit reset-once action header")
-		return false, false
+		return false, 0, false
 	}
-	var req struct {
-		Confirm            string `json:"confirm"`
-		AcknowledgeUnknown bool   `json:"acknowledgeUnknown"`
-	}
+	var req model.ResetOnceRequest
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid reset-once JSON body")
-		return false, false
+		return false, 0, false
 	}
 	if err := decoder.Decode(new(any)); err != io.EOF || req.Confirm != confirm || (action != "cancel" && req.AcknowledgeUnknown) {
 		writeError(w, http.StatusBadRequest, "invalid reset-once confirmation")
-		return false, false
+		return false, 0, false
 	}
-	return req.AcknowledgeUnknown, true
+	if req.ExpiryLeadMs != nil {
+		if action != "arm" || *req.ExpiryLeadMs <= 0 || *req.ExpiryLeadMs > model.MaxExpiryLeadMs {
+			writeError(w, http.StatusBadRequest, "expiryLeadMs requires arm and a positive lead of at most 24 hours")
+			return false, 0, false
+		}
+		return false, *req.ExpiryLeadMs, true
+	}
+	return req.AcknowledgeUnknown, 0, true
 }
 
 func writeResetResult(w http.ResponseWriter, state model.ResetOnceState, err error) {

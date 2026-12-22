@@ -175,7 +175,7 @@ The upstream WHAM body nests the timestamp:
 }
 ```
 
-`usagent` accepts either a top-level or `credit.redeemed_at` timestamp. `already_redeemed` is treated as a confirmed idempotent success. A 2xx body that cannot be confirmed leaves reset-once `unknown` and is never retried. If a later refresh sees the claimed credit no longer available and the account-wide weekly window recovered, the toggle is marked `consumed` without another POST.
+`usagent` accepts either a top-level or `credit.redeemed_at` timestamp. `already_redeemed` is treated as a confirmed idempotent success. A 2xx body that cannot be confirmed leaves reset-once `unknown` and is never retried. For a zero-only arm, if a later refresh sees the claimed credit no longer available and the account-wide weekly window recovered, the toggle is marked `consumed` without another POST. Expiry-enabled arms require manual reconciliation because a credit may simply have expired with quota remaining.
 
 This calls:
 
@@ -192,7 +192,7 @@ After a successful consume, `usagent` refreshes the ChatGPT provider so `/v1/usa
 
 ## One-shot automatic redemption
 
-`reset-once` is a toggle, not a standing config permission. It authorizes the running daemon to spend **at most one** banked credit when the account-wide weekly window is freshly reported as exhausted (`used_percent == 100`, seven-day duration, reset still in the future). It does not fire on the 5h/session window or model-specific weekly windows.
+By default, `reset-once` authorizes the running daemon to spend **at most one** banked credit when a fresh account-wide weekly window shows zero remaining quota. It does not fire on the 5h/session window or model-specific weekly windows.
 
 ```sh
 usagent reset-once arm
@@ -201,7 +201,9 @@ usagent reset-once status
 usagent reset-once cancel
 ```
 
-Repeated `arm` commands do not stack credits. Authorization is stored next to the snapshot as `snapshot.json.reset-once.json` and survives daemon restarts. After a successful spend, or if no eligible credit exists, the toggle disarms.
+Use `usagent reset-once arm --provider chatgpt --before-expiry` to add [a credit expiry trigger](../README.md#spend-before-a-reset-credit-expires). The default lead is 20 minutes. Set a custom lead with `--expiry-lead 30m` or supply `expiryLeadMs` in the confirmed loopback arm body. The daemon checks the credit listing's `expires_at` on refresh. With quota remaining it considers only available credits that permit early use. CLIProxy Codex uses the same selection rules.
+
+Repeated `arm` commands do not stack credits. Authorization is stored next to the snapshot as `snapshot.json.reset-once.json` and survives daemon restarts. After a successful spend, or at zero remaining quota with no eligible credit, the toggle disarms.
 
 Selection rule: the available, unexpired credit with the earliest `expiresAt`. Credits with missing or invalid expiry are skipped. The selected credit ID and a request ID are persisted **before** the consume POST. An ambiguous outcome (`unknown`) is never retried automatically; verify the account, then `usagent reset-once cancel --acknowledge-unknown` if you have reconciled it. That acknowledgement does not refund a credit or authorize another spend.
 
@@ -210,7 +212,7 @@ Requirements:
 - The HTTP daemon must be running the version that includes `reset-once`. Local CLI refreshes never redeem.
 - Control commands must connect directly over loopback (`127.0.0.1` / `::1` / `localhost`). Wildcard listeners (`0.0.0.0` / `::`) are supported: remote usage readers can use the same daemon, but remote reset control is rejected. If the configured client URL uses a network address, run on the daemon host with `--daemon-url http://127.0.0.1:8788`. A daemon bound only to a specific network IP must also be configured to accept loopback connections.
 - `allowResetConsume` is **not** required for `reset-once`. Manual consume still requires that config flag.
-- Detection normally uses the ChatGPT refresh cadence (usually five minutes). When run interactively, `arm` checks cached weekly usage and, if it shows zero remaining, **offers** to use one reset now. Only an explicit yes sends a separate `use-now` request. `arm --now` makes that explicit request without prompting (including when already armed). The daemon still performs two fresh account-bound weekly checks and a credit listing under the reset-once lock before redeeming; a recovered window stays armed and spends nothing. JSON/non-interactive `arm` without `--now` never spends immediately.
+- Detection normally uses the ChatGPT refresh cadence (usually five minutes). When run interactively, `arm` checks cached weekly usage and, if it shows zero remaining, **offers** to use one reset now. Only an explicit yes sends a separate `use-now` request. `arm --now` makes that explicit request without prompting (including when already armed). The daemon still performs two fresh account-bound weekly checks and a credit listing under the reset-once lock before redeeming; a recovered window stays armed unless a separately authorized credit expiry trigger is due. JSON/non-interactive `arm` without `--now` never spends immediately.
 
 Local control API (loopback peer, no `Origin`, no forwarded-client headers, explicit action header + JSON confirm):
 

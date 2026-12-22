@@ -39,6 +39,7 @@ type App struct {
 	mu                sync.Mutex
 	inFlight          map[string]bool
 	refreshes         sync.WaitGroup
+	resetNow          func() time.Time
 	resetMu           sync.Mutex
 	claudeResetMu     sync.Mutex
 	cliProxyResetMu   sync.Mutex
@@ -127,7 +128,7 @@ func New(cfg config.Config, logger *slog.Logger) *App {
 		ps = append(ps, noop.New(id, label))
 		timings[id] = ProviderTiming{RefreshMs: cfg.Quota.RefreshMs, StaleMs: max(cfg.Quota.RefreshMs*3, int64((15*time.Minute)/time.Millisecond))}
 	}
-	return &App{ResetEvents: resetevents.New(cfg.Server.StatePath), Cfg: cfg, Store: cache.NewStore(cfg.Server.StatePath), History: history.NewStore(history.DefaultPath(cfg.Server.StatePath)), Providers: ps, Timings: timings, StartedAt: time.Now().UnixMilli(), Logger: logger, inFlight: map[string]bool{}}
+	return &App{resetNow: time.Now, ResetEvents: resetevents.New(cfg.Server.StatePath), Cfg: cfg, Store: cache.NewStore(cfg.Server.StatePath), History: history.NewStore(history.DefaultPath(cfg.Server.StatePath)), Providers: ps, Timings: timings, StartedAt: time.Now().UnixMilli(), Logger: logger, inFlight: map[string]bool{}}
 }
 
 func LabelFor(id string) string {

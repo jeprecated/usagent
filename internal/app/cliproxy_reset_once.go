@@ -2,8 +2,6 @@ package app
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +12,7 @@ import (
 
 	"github.com/jeprecated/usagent/internal/atomicfile"
 	"github.com/jeprecated/usagent/internal/model"
+	"github.com/jeprecated/usagent/internal/providers"
 	"github.com/jeprecated/usagent/internal/providers/cliproxy"
 )
 
@@ -86,7 +85,7 @@ func (a *App) cliProxyResetSummaries() []model.CLIProxyResetSummary {
 	}
 	var out []model.CLIProxyResetSummary
 	for _, r := range states {
-		out = append(out, model.CLIProxyResetSummary{Label: r.Target.Label(), Status: r.State.Status, Message: r.State.Message})
+		out = append(out, model.CLIProxyResetSummary{ResetTiming: r.State.ResetTiming, Label: r.Target.Label(), Status: r.State.Status, Message: r.State.Message})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Label < out[j].Label })
 	return out
@@ -94,7 +93,7 @@ func (a *App) cliProxyResetSummaries() []model.CLIProxyResetSummary {
 
 // CLIProxyResetOnce keeps status and cancellation available even if the proxy
 // is offline or the chosen credential has been removed.
-func (a *App) CLIProxyResetOnce(ctx context.Context, action, selector, binding string, acknowledge bool) (model.ResetOnceState, error) {
+func (a *App) CLIProxyResetOnce(ctx context.Context, action, selector, binding string, acknowledge bool, leadMs int64) (model.ResetOnceState, error) {
 	var empty model.ResetOnceState
 	selector = strings.TrimSpace(selector)
 	if selector == "" {
@@ -130,13 +129,13 @@ func (a *App) CLIProxyResetOnce(ctx context.Context, action, selector, binding s
 			return r.State, errors.New("redemption outcome unknown, verify the account before cancel --acknowledge-unknown")
 		}
 		r.State.Status = "cancelled"
-		r.State.UpdatedAt = time.Now().UnixMilli()
+		r.State.UpdatedAt = a.resetNow().UnixMilli()
 		r.State.Message = "Reset-once cancelled."
 		return r.State, a.saveProxyResets(states)
 	case "arm":
 		for _, provider := range a.Providers {
 			if p, ok := provider.(*cliproxy.Provider); ok {
-				return a.armProxyReset(ctx, p, states, selector, binding, r)
+				return a.armProxyReset(ctx, p, states, selector, binding, r, leadMs)
 			}
 		}
 		return empty, errors.New("CLIProxy provider is not enabled")
@@ -145,7 +144,7 @@ func (a *App) CLIProxyResetOnce(ctx context.Context, action, selector, binding s
 	}
 }
 
-func (a *App) armProxyReset(ctx context.Context, p *cliproxy.Provider, states proxyResets, selector, binding string, prior *proxyReset) (model.ResetOnceState, error) {
+func (a *App) armProxyReset(ctx context.Context, p *cliproxy.Provider, states proxyResets, selector, binding string, prior *proxyReset, leadMs int64) (model.ResetOnceState, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	b, err := p.BindResetAccount(ctx, selector, nil)
@@ -175,16 +174,15 @@ func (a *App) armProxyReset(ctx context.Context, p *cliproxy.Provider, states pr
 			return other.State, errors.New("CLIProxy binding changed or already armed under another credential, cancel the original authorization first")
 		}
 	}
-	if r == nil || r.State.Status != "armed" {
-		now := time.Now().UnixMilli()
-		r = &proxyReset{Target: t, State: model.ResetOnceState{
-			Version: 1, AccountID: t.AccountID, Status: "armed", ArmedAt: now, UpdatedAt: now,
-			Message: "Use one reset at weekly exhaustion.",
-		}}
-		states[t.AuthIndex] = r
-	} else {
-		r.Target.Name = t.Name
+	if r == nil {
+		r = &proxyReset{}
 	}
+	armed, err := armResetOnce(r.State, t.AccountID, a.resetNow(), leadMs)
+	if err != nil {
+		return r.State, err
+	}
+	r.Target, r.State = t, armed
+	states[t.AuthIndex] = r
 	if err := a.saveProxyResets(states); err != nil {
 		return model.ResetOnceState{}, err
 	}
@@ -199,7 +197,7 @@ func (a *App) refreshCLIProxyResets(ctx context.Context, p *cliproxy.Provider, i
 		return
 	}
 	for _, r := range states {
-		if r.State.Status != "armed" || !r.Target.NeedsCheck(items) {
+		if r.State.Status != "armed" || !r.Target.NeedsCheck(items, r.State.ResetTiming, a.resetNow()) {
 			continue
 		}
 		if err := a.refreshProxyReset(ctx, p, r.Target.AuthIndex); err != nil {
@@ -236,78 +234,45 @@ func (a *App) proxyCheckError(states proxyResets, r *proxyReset, err error) erro
 		return err
 	}
 	r.State.Status = "failed"
-	r.State.UpdatedAt = time.Now().UnixMilli()
+	r.State.UpdatedAt = a.resetNow().UnixMilli()
 	r.State.Message = "CLIProxy account changed. Reset-once disarmed."
 	return errors.Join(err, a.saveProxyResets(states))
 }
 
 // The cross-process lock covers both live checks, durable claim and single POST.
 func (a *App) checkProxyReset(ctx context.Context, p *cliproxy.Provider, b *cliproxy.ResetAccount, states proxyResets, r *proxyReset) error {
-	exhausted, grants, err := b.Check(ctx)
-	if err != nil || !exhausted {
-		return err
-	}
-	var id, expires string
-	if b.Target.Kind == "claude" {
-		credit, ok := earliestClaudeResetCredit(grants, time.Now())
-		if ok {
-			id, expires = credit.ID, credit.ExpiresAt
-		}
-	} else {
-		credits, err := b.CodexCredits(ctx)
-		if err != nil {
-			return err
-		}
-		credit, ok := earliestResetCredit(credits, time.Now())
-		if ok {
-			id, expires = credit.ID, credit.ExpiresAt
-		}
-	}
 	s := &r.State
-	if id != "" {
-		exhausted, grants, err = b.Check(ctx)
-		if err != nil || !exhausted {
-			return err
+	save := func(model.ResetOnceState) error { return a.saveProxyResets(states) }
+	credit, err := a.checkResetTrigger(s, func() (resetCheck, error) {
+		weekly, grants, err := b.Check(ctx)
+		if err != nil || weekly == providers.WeeklyUnknown || (weekly != providers.WeeklyExhausted && s.ExpiryLeadMs == 0) {
+			return resetCheck{weekly: weekly}, err
 		}
 		if b.Target.Kind == "claude" {
-			// Usage includes the latest grant eligibility as well as the limit.
-			credit, ok := earliestClaudeResetCredit(grants, time.Now())
-			if !ok || credit.ID != id {
-				return errors.New("Claude grant eligibility changed during the check, account remains armed")
-			}
+			return resetCheck{weekly, earliestClaudeResetCredit(grants, weekly, a.resetNow())}, nil
 		}
-		b, err = p.BindResetAccount(ctx, "", &r.Target)
-		if err != nil {
-			return a.proxyCheckError(states, r, err)
-		}
+		credits, err := b.CodexCredits(ctx)
+		return resetCheck{weekly, earliestResetCredit(credits, weekly, a.resetNow())}, err
+	}, save)
+	if err != nil || credit.id == "" {
+		return err
 	}
-	expiry, _ := time.Parse(time.RFC3339Nano, expires)
-	if id == "" || !expiry.After(time.Now()) {
-		s.Status = "failed"
-		s.Message = "No eligible unexpired weekly reset. Reset-once disarmed."
-		s.UpdatedAt = time.Now().UnixMilli()
-		return a.saveProxyResets(states)
+	b, err = p.BindResetAccount(ctx, "", &r.Target)
+	if err != nil {
+		return a.proxyCheckError(states, r, err)
 	}
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	var nonce [16]byte
-	if _, err := rand.Read(nonce[:]); err != nil {
+	if err := a.claimReset(s, credit.id, "", a.resetNow(), save); err != nil {
 		return err
 	}
-	s.CreditID, s.RedeemRequestID = id, hex.EncodeToString(nonce[:])
-	s.Status = "unknown"
-	s.Message = "Redemption unconfirmed. Verify the account before acknowledging cancellation."
-	s.UpdatedAt = time.Now().UnixMilli()
-	if err := a.saveProxyResets(states); err != nil {
-		return fmt.Errorf("claim not durable, no credit sent: %w", err)
-	}
-	if err := b.Consume(ctx, id, s.RedeemRequestID); err != nil {
+	if err := b.Consume(ctx, credit.id, s.RedeemRequestID); err != nil {
 		return fmt.Errorf("redemption outcome unknown, do not retry: %w", err)
 	}
 	a.Store.RequestRefresh(cliproxy.ProviderID)
 	s.Status = "consumed"
 	s.Message = "One reset consumed. Reset-once disarmed."
-	s.UpdatedAt = time.Now().UnixMilli()
+	s.UpdatedAt = a.resetNow().UnixMilli()
 	return a.saveProxyResets(states)
 }

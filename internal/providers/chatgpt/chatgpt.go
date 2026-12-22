@@ -91,9 +91,9 @@ type usagePayload struct {
 }
 
 type usageWindow struct {
-	UsedPercent        float64 `json:"used_percent"`
-	LimitWindowSeconds int64   `json:"limit_window_seconds"`
-	ResetAfterSeconds  int64   `json:"reset_after_seconds"`
+	UsedPercent        *float64 `json:"used_percent"`
+	LimitWindowSeconds int64    `json:"limit_window_seconds"`
+	ResetAfterSeconds  int64    `json:"reset_after_seconds"`
 }
 
 type additionalLimit struct {
@@ -110,11 +110,13 @@ type additionalLimit struct {
 type resetCreditsPayload struct {
 	AvailableCount int `json:"available_count"`
 	Credits        []struct {
-		ID        string `json:"id"`
-		Status    string `json:"status"`
-		Title     string `json:"title"`
-		GrantedAt string `json:"granted_at"`
-		ExpiresAt string `json:"expires_at"`
+		UseRequiresLimit bool   `json:"use_requires_limit"`
+		UsableNow        *bool  `json:"usable_now"`
+		ID               string `json:"id"`
+		Status           string `json:"status"`
+		Title            string `json:"title"`
+		GrantedAt        string `json:"granted_at"`
+		ExpiresAt        string `json:"expires_at"`
 	} `json:"credits"`
 }
 
@@ -137,42 +139,56 @@ func (p *Provider) Fetch(ctx context.Context, now time.Time) (providers.Result, 
 // FetchForReset only reports exhaustion from an unambiguous account-wide seven
 // day window in this successful response, never from normalized/rounded cache.
 func (p *Provider) FetchForReset(ctx context.Context, now time.Time) (providers.Result, bool, error) {
+	result, weekly, err := p.FetchResetUsage(ctx, now)
+	return result, weekly == providers.WeeklyExhausted, err
+}
+
+func (p *Provider) FetchResetUsage(ctx context.Context, now time.Time) (providers.Result, providers.WeeklyQuota, error) {
 	resp, err := p.do(ctx, http.MethodGet, p.cfg.EndpointURL, nil)
 	if err != nil {
-		return providers.Result{}, false, err
+		return providers.Result{}, providers.WeeklyUnknown, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		retry := ratelimit.RetryAfter(resp.Header, now)
-		return providers.Result{RetryAfter: retry}, false, providers.HTTPStatusError("chatgpt usage", resp.StatusCode, retry, resp.Body)
+		return providers.Result{RetryAfter: retry}, providers.WeeklyUnknown, providers.HTTPStatusError("chatgpt usage", resp.StatusCode, retry, resp.Body)
 	}
 	var payload usagePayload
 	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
-		return providers.Result{}, false, err
+		return providers.Result{}, providers.WeeklyUnknown, err
 	}
-	return providers.Result{Items: Normalize(payload, now, p.cfg.RefreshMs, p.cfg.StaleMs)}, weeklyExhausted(payload), nil
+	return providers.Result{Items: Normalize(payload, now, p.cfg.RefreshMs, p.cfg.StaleMs)}, weeklyQuota(payload), nil
 }
 
-// WeeklyExhaustedJSON checks raw usage without rounding or including model limits.
-func WeeklyExhaustedJSON(body []byte) (bool, error) {
+// WeeklyQuotaJSON checks raw usage without rounding or including model limits.
+func WeeklyQuotaJSON(body []byte) (providers.WeeklyQuota, error) {
 	var payload usagePayload
 	if err := json.Unmarshal(body, &payload); err != nil {
-		return false, err
+		return providers.WeeklyUnknown, err
 	}
-	return weeklyExhausted(payload), nil
+	return weeklyQuota(payload), nil
 }
 
-func weeklyExhausted(payload usagePayload) bool {
-	weeklyCount, exhausted := 0, false
-	if payload.RateLimit != nil {
-		for _, w := range []*usageWindow{payload.RateLimit.PrimaryWindow, payload.RateLimit.SecondaryWindow} {
-			if w != nil && w.LimitWindowSeconds == 7*24*60*60 {
-				weeklyCount++
-				exhausted = w.UsedPercent == 100 && w.ResetAfterSeconds > 0
+func weeklyQuota(payload usagePayload) providers.WeeklyQuota {
+	if payload.RateLimit == nil {
+		return providers.WeeklyUnknown
+	}
+	var weekly *usageWindow
+	for _, w := range []*usageWindow{payload.RateLimit.PrimaryWindow, payload.RateLimit.SecondaryWindow} {
+		if w != nil && w.LimitWindowSeconds == 7*24*60*60 {
+			if weekly != nil {
+				return providers.WeeklyUnknown
 			}
+			weekly = w
 		}
 	}
-	return weeklyCount == 1 && exhausted
+	if weekly == nil || weekly.ResetAfterSeconds <= 0 || weekly.UsedPercent == nil || *weekly.UsedPercent < 0 || *weekly.UsedPercent > 100 {
+		return providers.WeeklyUnknown
+	}
+	if *weekly.UsedPercent == 100 {
+		return providers.WeeklyExhausted
+	}
+	return providers.WeeklyRemaining
 }
 
 func (p *Provider) ListResetCredits(ctx context.Context, now time.Time) (model.ChatGPTResetCreditsResponse, error) {
@@ -195,7 +211,7 @@ func DecodeResetCredits(r io.Reader, now time.Time) (model.ChatGPTResetCreditsRe
 	}
 	credits := make([]model.ChatGPTResetCredit, 0, len(payload.Credits))
 	for _, c := range payload.Credits {
-		credits = append(credits, model.ChatGPTResetCredit{ID: c.ID, Status: c.Status, Title: c.Title, GrantedAt: c.GrantedAt, ExpiresAt: c.ExpiresAt})
+		credits = append(credits, model.ChatGPTResetCredit{UseRequiresLimit: c.UseRequiresLimit, UsableNow: c.UsableNow, ID: c.ID, Status: c.Status, Title: c.Title, GrantedAt: c.GrantedAt, ExpiresAt: c.ExpiresAt})
 	}
 	return model.ChatGPTResetCreditsResponse{Provider: "chatgpt", AvailableCount: payload.AvailableCount, Credits: credits, FetchedAt: now.UnixMilli()}, nil
 }
@@ -407,7 +423,10 @@ func Normalize(payload usagePayload, now time.Time, refreshMs, staleMs int64) []
 }
 
 func windowItem(id, label string, w usageWindow, now time.Time, refreshMs, staleMs int64) model.QuotaItem {
-	used := clampPercent(w.UsedPercent)
+	var used float64
+	if w.UsedPercent != nil {
+		used = clampPercent(*w.UsedPercent)
+	}
 	remaining := math.Max(0, 100-used)
 	windowID, windowLabel, windowKind := windowMeta(w.LimitWindowSeconds)
 	suffix := windowID

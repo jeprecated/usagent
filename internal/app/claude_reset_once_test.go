@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/jeprecated/usagent/internal/model"
+	"github.com/jeprecated/usagent/internal/providers"
 	"github.com/jeprecated/usagent/internal/providers/claude"
 )
 
@@ -14,11 +15,11 @@ func TestEarliestClaudeResetCreditSkipsFableResets(t *testing.T) {
 		{ID: "fable", Kind: claude.ResetKindFable, Status: "available", ExpiresAt: "2026-11-25T00:00:00Z"},
 		{ID: "weekly", Kind: claude.ResetKindWeekly, Status: "available", ExpiresAt: "2026-12-10T22:00:00Z"},
 	}}
-	if got, ok := earliestClaudeResetCredit(credits, now); !ok || got.ID != "weekly" {
-		t.Fatalf("selected=%+v ok=%v, want the weekly reset", got, ok)
+	if got := earliestClaudeResetCredit(credits, providers.WeeklyExhausted, now); got.id != "weekly" {
+		t.Fatalf("selected=%+v want the weekly reset", got)
 	}
 	credits.Credits = credits.Credits[:1]
-	if got, ok := earliestClaudeResetCredit(credits, now); ok {
+	if got := earliestClaudeResetCredit(credits, providers.WeeklyExhausted, now); got.id != "" {
 		t.Fatalf("selected Fable reset %+v for weekly exhaustion", got)
 	}
 }

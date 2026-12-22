@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/jeprecated/usagent/internal/model"
+	"github.com/jeprecated/usagent/internal/providers"
 	"github.com/jeprecated/usagent/internal/providers/chatgpt"
 )
 
@@ -88,12 +89,15 @@ func (a *App) readResetOnce() (model.ChatGPTResetOnce, error) {
 }
 
 func validateResetOnce(s model.ResetOnceState) error {
+	if s.ExpiryLeadMs < 0 || s.ExpiryLeadMs > model.MaxExpiryLeadMs {
+		return errors.New("invalid reset-once expiry lead")
+	}
 	if s.Version != 1 {
 		return errors.New("invalid reset-once state version")
 	}
 	switch s.Status {
 	case "armed":
-		if s.AccountID == "" || s.ArmedAt <= 0 || s.CreditID != "" || s.RedeemRequestID != "" {
+		if s.AccountID == "" || s.ArmedAt <= 0 || s.TriggeredBy != "" || s.CreditID != "" || s.RedeemRequestID != "" {
 			return errors.New("invalid armed reset-once state")
 		}
 	case "unknown", "consumed":
@@ -151,7 +155,7 @@ func (a *App) ChatGPTResetOnceStatus() model.ChatGPTResetOnce {
 	return s
 }
 
-func (a *App) ArmChatGPTResetOnce(now time.Time) (model.ChatGPTResetOnce, error) {
+func (a *App) ArmChatGPTResetOnce(now time.Time, leadMs int64) (model.ChatGPTResetOnce, error) {
 	if !a.resetOnceDaemon.Load() {
 		return model.ChatGPTResetOnce{}, errors.New("reset-once requires the running daemon")
 	}
@@ -179,11 +183,11 @@ func (a *App) ArmChatGPTResetOnce(now time.Time) (model.ChatGPTResetOnce, error)
 	if err != nil {
 		return s, err
 	}
-	if s.Status == "armed" {
-		return s, nil
+	armed, err := armResetOnce(s, account, now, leadMs)
+	if err != nil || armed == s {
+		return s, err
 	}
-	s = model.ChatGPTResetOnce{Version: 1, Status: "armed", AccountID: account, ArmedAt: now.UnixMilli(), UpdatedAt: now.UnixMilli(), Message: "Use one reset when the account-wide weekly quota reaches zero; earliest valid expiry first."}
-	return s, a.saveResetOnce(s)
+	return armed, a.saveResetOnce(armed)
 }
 
 func (a *App) CancelChatGPTResetOnce(acknowledgeUnknown bool, now time.Time) (model.ChatGPTResetOnce, error) {
@@ -262,7 +266,8 @@ func (a *App) refreshChatGPTResetOnceLocked(ctx context.Context, p *chatgpt.Prov
 		a.recordRefresh(p, result, fetchErr, now)
 		return
 	}
-	if s.Status == "unknown" {
+	// A missing credit after its deadline can simply mean it expired.
+	if s.Status == "unknown" && s.ExpiryLeadMs == 0 {
 		a.reconcileUnknownResetOnce(ctx, p, s, now)
 		return
 	}
@@ -276,48 +281,36 @@ func (a *App) refreshChatGPTResetOnceLocked(ctx context.Context, p *chatgpt.Prov
 		a.resetOnceFailed(s, err.Error(), now)
 		return
 	}
-	result, exhausted, err := bound.FetchForReset(ctx, now)
-	a.recordRefresh(p, result, err, now)
-	if err != nil || !exhausted {
-		return
-	}
-	credits, err := bound.ListResetCredits(ctx, time.Now())
+	credit, err := a.checkResetTrigger(&s, func() (resetCheck, error) {
+		at := a.resetNow()
+		result, weekly, err := bound.FetchResetUsage(ctx, at)
+		a.recordRefresh(p, result, err, at)
+		if err != nil || weekly == providers.WeeklyUnknown || (weekly != providers.WeeklyExhausted && s.ExpiryLeadMs == 0) {
+			return resetCheck{weekly: weekly}, err
+		}
+		credits, err := bound.ListResetCredits(ctx, a.resetNow())
+		return resetCheck{weekly, earliestResetCredit(credits, weekly, a.resetNow())}, err
+	}, a.saveResetOnce)
 	if err != nil {
-		a.Logger.Warn("reset-once credit listing failed; no redemption", "error", err)
+		a.Logger.Warn("ChatGPT reset-once check stopped", "error", err)
 		return
 	}
-	credit, ok := earliestResetCredit(credits, time.Now())
-	if !ok {
-		a.resetOnceFailed(s, "No eligible unexpired credit; reset-once disarmed.", now)
+	if credit.id == "" {
 		return
 	}
-	// Recheck after listing to avoid spending on stale zero usage if a natural
-	// reset or an external redemption happened while the list was in flight.
-	result, exhausted, err = bound.FetchForReset(ctx, time.Now())
-	a.recordRefresh(p, result, err, time.Now())
-	if err != nil || !exhausted {
-		return
-	}
-	// Credentials may have changed during network calls. Never switch account;
-	// also disarm rather than spending against a no-longer-selected account.
 	if _, _, err = p.BindAccount(s.AccountID); err != nil {
 		a.resetOnceFailed(s, err.Error(), now)
-		return
-	}
-	expiry, _ := time.Parse(time.RFC3339Nano, credit.ExpiresAt)
-	if !expiry.After(time.Now()) {
-		a.resetOnceFailed(s, "Selected reset credit expired before redemption; disarmed.", now)
 		return
 	}
 	if ctx.Err() != nil {
 		return
 	}
-	if _, err := a.redeemResetCredit(ctx, bound, s, credit.ID, "", time.Now()); err != nil {
+	if _, err := a.redeemResetCredit(ctx, bound, s, credit.id, "", a.resetNow()); err != nil {
 		a.Logger.Error("reset-once redemption stopped; will not retry an unknown outcome", "error", err)
 		return
 	}
-	result, err = bound.Fetch(ctx, time.Now())
-	a.recordRefresh(p, result, err, time.Now())
+	result, err := bound.Fetch(ctx, a.resetNow())
+	a.recordRefresh(p, result, err, a.resetNow())
 }
 
 func (a *App) reconcileUnknownResetOnce(ctx context.Context, p *chatgpt.Provider, s model.ChatGPTResetOnce, now time.Time) {
@@ -332,7 +325,7 @@ func (a *App) reconcileUnknownResetOnce(ctx context.Context, p *chatgpt.Provider
 	if err != nil {
 		return
 	}
-	credits, err := bound.ListResetCredits(ctx, time.Now())
+	credits, err := bound.ListResetCredits(ctx, a.resetNow())
 	if err != nil {
 		a.Logger.Warn("reset-once reconcile could not list credits; leaving unknown", "error", err)
 		return
@@ -341,7 +334,7 @@ func (a *App) reconcileUnknownResetOnce(ctx context.Context, p *chatgpt.Provider
 		return
 	}
 	s.Status = "consumed"
-	s.UpdatedAt = time.Now().UnixMilli()
+	s.UpdatedAt = a.resetNow().UnixMilli()
 	s.Message = "One reset consumed; confirmed by missing claimed credit and weekly recovery. Reset-once is disarmed."
 	if err := a.saveResetOnce(s); err != nil {
 		a.Logger.Error("reset-once reconcile not durable; leaving unknown", "error", err)
@@ -358,48 +351,42 @@ func claimedCreditStillAvailable(credits model.ChatGPTResetCreditsResponse, cred
 	return false
 }
 
-func earliestResetCredit(credits model.ChatGPTResetCreditsResponse, now time.Time) (model.ChatGPTResetCredit, bool) {
-	var selected model.ChatGPTResetCredit
-	var earliest time.Time
-	if credits.AvailableCount <= 0 {
-		return selected, false
-	}
-	for _, c := range credits.Credits {
-		expires, err := time.Parse(time.RFC3339Nano, c.ExpiresAt)
-		if c.Status != "available" || strings.TrimSpace(c.ID) == "" || err != nil || !expires.After(now) {
-			continue
-		}
-		if selected.ID == "" || expires.Before(earliest) || (expires.Equal(earliest) && c.ID < selected.ID) {
-			selected = c
-			earliest = expires
-		}
-	}
-	return selected, selected.ID != ""
-}
-
-// Both manual and automatic redemption hold lockResetOnce and pass through
-// this durable claim. No retries are made, even for apparently transient errors.
-func (a *App) redeemResetCredit(ctx context.Context, p *chatgpt.Provider, s model.ChatGPTResetOnce, creditID, requestID string, now time.Time) (model.ChatGPTResetConsumeResponse, error) {
+// The caller holds the account lock through this durable claim and the
+// single POST. Recheck expiry after fsync in case the last poll ran late.
+func (a *App) claimReset(s *model.ResetOnceState, creditID, requestID string, now time.Time, save func(model.ResetOnceState) error) error {
 	if requestID == "" {
-		var id [16]byte
-		if _, err := rand.Read(id[:]); err != nil {
-			return model.ChatGPTResetConsumeResponse{}, err
+		var nonce [16]byte
+		if _, err := rand.Read(nonce[:]); err != nil {
+			return err
 		}
-		requestID = hex.EncodeToString(id[:])
+		requestID = hex.EncodeToString(nonce[:])
 	}
 	s.Status = "unknown"
 	s.CreditID, s.RedeemRequestID = creditID, requestID
 	s.UpdatedAt = now.UnixMilli()
-	s.Message = "Redemption started; outcome not yet confirmed. Never auto-retry. Verify the account before acknowledging cancellation."
-	if err := a.saveResetOnce(s); err != nil {
-		return model.ChatGPTResetConsumeResponse{}, fmt.Errorf("claim not durable; no credit sent: %w", err)
+	s.Message = "Redemption unconfirmed. Verify the account before acknowledging cancellation."
+	if err := save(*s); err != nil {
+		return fmt.Errorf("claim not durable, no credit sent: %w", err)
 	}
-	res, err := p.ConsumeResetCredit(ctx, creditID, requestID, now)
+	if s.CreditExpiresAt > 0 && a.resetNow().UnixMilli() >= s.CreditExpiresAt {
+		s.Status = "failed"
+		s.Message = "Selected reset credit expired before redemption. Reset-once disarmed."
+		s.UpdatedAt = a.resetNow().UnixMilli()
+		return errors.Join(errors.New(s.Message), save(*s))
+	}
+	return nil
+}
+
+func (a *App) redeemResetCredit(ctx context.Context, p *chatgpt.Provider, s model.ChatGPTResetOnce, creditID, requestID string, now time.Time) (model.ChatGPTResetConsumeResponse, error) {
+	if err := a.claimReset(&s, creditID, requestID, now, a.saveResetOnce); err != nil {
+		return model.ChatGPTResetConsumeResponse{}, err
+	}
+	res, err := p.ConsumeResetCredit(ctx, creditID, s.RedeemRequestID, now)
 	if err != nil {
 		return res, fmt.Errorf("redemption outcome unknown; do not retry: %w", err)
 	}
 	s.Status, s.Message = "consumed", "One reset consumed; reset-once is disarmed."
-	s.UpdatedAt = time.Now().UnixMilli()
+	s.UpdatedAt = a.resetNow().UnixMilli()
 	if err := a.saveResetOnce(s); err != nil {
 		return res, fmt.Errorf("credit consumed but completion not durable; do not retry: %w", err)
 	}
@@ -431,13 +418,14 @@ func (a *App) consumeManualResetCredit(ctx context.Context, p *chatgpt.Provider,
 		return model.ChatGPTResetConsumeResponse{}, err
 	}
 	s.AccountID = account
+	s.ResetTiming = model.ResetTiming{}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	res, err := a.redeemResetCredit(ctx, bound, s, strings.TrimSpace(creditID), requestID, now)
 	if err != nil {
 		return res, err
 	}
-	result, fetchErr := bound.Fetch(ctx, time.Now())
-	a.recordRefresh(p, result, fetchErr, time.Now())
+	result, fetchErr := bound.Fetch(ctx, a.resetNow())
+	a.recordRefresh(p, result, fetchErr, a.resetNow())
 	return res, nil
 }

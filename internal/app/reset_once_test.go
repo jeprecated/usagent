@@ -126,7 +126,7 @@ func weeklyUsage(used float64) string {
 }
 func (f *resetFixture) arm() model.ChatGPTResetOnce {
 	f.t.Helper()
-	s, err := f.app.ArmChatGPTResetOnce(f.now)
+	s, err := f.app.ArmChatGPTResetOnce(f.now, 0)
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -324,7 +324,7 @@ func TestResetOnceAmbiguousOutcomesNeverRetry(t *testing.T) {
 			if f.posts.Load() != 1 || f.state().Status != "unknown" {
 				t.Fatalf("posts=%d state=%+v", f.posts.Load(), f.state())
 			}
-			if _, err := f.app.ArmChatGPTResetOnce(f.now); err == nil {
+			if _, err := f.app.ArmChatGPTResetOnce(f.now, 0); err == nil {
 				t.Fatal("rearmed unknown outcome")
 			}
 			if _, err := f.app.CancelChatGPTResetOnce(false, f.now); err == nil {
@@ -450,7 +450,7 @@ func TestResetOnceManualConsumeUsesSameSafetyBoundary(t *testing.T) {
 		done := make(chan struct{})
 		go func() { defer close(done); f.refresh() }()
 		<-entered
-		_, armErr := f.app.ArmChatGPTResetOnce(f.now)
+		_, armErr := f.app.ArmChatGPTResetOnce(f.now, 0)
 		_, cancelErr := f.app.CancelChatGPTResetOnce(true, f.now)
 		_, manualErr := f.app.ConsumeChatGPTResetCredit(context.Background(), "late", "manual-request", f.now)
 		close(release)
@@ -492,7 +492,7 @@ func TestResetOnceInvalidOrUnwritableStateFailsClosed(t *testing.T) {
 			t.Fatal(err)
 		}
 		f.refresh()
-		if _, err := f.app.ArmChatGPTResetOnce(f.now); err == nil {
+		if _, err := f.app.ArmChatGPTResetOnce(f.now, 0); err == nil {
 			t.Fatal("overwrote corrupt state")
 		}
 		if f.posts.Load() != 0 || f.state().Status != "blocked" {
@@ -502,7 +502,7 @@ func TestResetOnceInvalidOrUnwritableStateFailsClosed(t *testing.T) {
 	t.Run("missing-path", func(t *testing.T) {
 		f := newResetFixture(t)
 		f.app.Cfg.Server.StatePath = ""
-		if _, err := f.app.ArmChatGPTResetOnce(f.now); err == nil {
+		if _, err := f.app.ArmChatGPTResetOnce(f.now, 0); err == nil {
 			t.Fatal("armed without durable storage")
 		}
 		f.refresh()

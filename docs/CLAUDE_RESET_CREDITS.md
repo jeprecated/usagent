@@ -152,13 +152,13 @@ Content-Type: application/json
 {"program":"cedar_ember","grant_id":"...","request_id":"..."}
 ```
 
-Confirmed success results are `reset` and `already_used` (idempotent). Other 2xx results such as `not_limited`, `cooldown`, and `ineligible` are treated as a confirmed non-spend and are not retried automatically. An unreadable 2xx body leaves reset-once `unknown`.
+Confirmed success results are `reset` and `already_used` (idempotent). Other results such as `not_limited`, `cooldown`, `ineligible` or an unreadable 2xx body leave reset-once `unknown`. The daemon never retries the POST automatically.
 
 After a successful consume, `usagent` refreshes the Claude provider so `/v1/usage` reflects the reset windows/count as soon as possible.
 
 ## One-shot automatic redemption
 
-`reset-once --provider claude-code` is a toggle, not a standing config permission. It authorizes the running daemon to spend **at most one** banked reset when the account-wide weekly window is freshly reported as exhausted (`weekly_all` utilization >= 100, reset still in the future). It does not fire on the 5h/session window or Fable-scoped weekly windows.
+By default, `reset-once` authorizes the running daemon to spend **at most one** banked reset when a fresh account-wide weekly window shows zero remaining quota. It does not fire on the 5h/session window or Fable-scoped weekly windows.
 
 ```sh
 usagent reset-once arm --provider claude-code
@@ -166,7 +166,11 @@ usagent reset-once status --provider claude-code
 usagent reset-once cancel --provider claude-code
 ```
 
-The ChatGPT toggle is independent and remains the default when `--provider` is omitted. Authorization is stored next to the snapshot as `snapshot.json.claude-reset-once.json`.
+For [zero remaining or imminent credit expiry](../README.md#spend-before-a-reset-credit-expires), arm with `usagent reset-once arm --provider claude-code --before-expiry`. The daemon checks on its normal refreshes, usually every 15 minutes. The default 20-minute lead uses the grant's `ends_at`. Change it with `--expiry-lead 30m`. The loopback arm body accepts `expiryLeadMs` in milliseconds.
+
+Only usable, unpaused weekly grants with resets left can be spent. Grants with `use_requires_limit: true` wait for zero remaining weekly quota. An earlier restricted grant cannot trigger a different grant early. Both direct Claude and CLIProxy recheck the selected grant and its expiry against fresh usage before sending a claim.
+
+The ChatGPT toggle is independent and remains the default for scripts when `--provider` and `--account` are omitted. Authorization is stored next to the snapshot as `snapshot.json.claude-reset-once.json`.
 
 Selection rule: the available, unexpired weekly grant with the earliest `expiresAt`. Fable resets are never spent, because they do not clear the weekly limit. Grants with missing or invalid expiry are skipped. The selected grant ID and a request ID are persisted **before** the consume POST.
 

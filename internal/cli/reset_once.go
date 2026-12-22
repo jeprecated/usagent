@@ -37,7 +37,10 @@ func runResetOnce(ctx context.Context, args []string, stdin io.Reader, interacti
 	fs := flag.NewFlagSet("usagent reset-once", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	opts := UsageOptions{ConfigPath: config.DefaultConfigPath(), Timeout: 10 * time.Second}
-	var acknowledge, nowRequested bool
+	var acknowledge, nowRequested, beforeExpiry, leadSet bool
+	var lead time.Duration
+	fs.BoolVar(&beforeExpiry, "before-expiry", false, "also spend just before an eligible reset expires")
+	fs.DurationVar(&lead, "expiry-lead", 20*time.Minute, "time before credit expiry")
 	fs.StringVar(&opts.ConfigPath, "config", opts.ConfigPath, "YAML config file")
 	fs.StringVar(&opts.DaemonURL, "daemon-url", "", "local daemon origin")
 	fs.StringVar(&opts.Host, "host", "", "local daemon host")
@@ -45,7 +48,7 @@ func runResetOnce(ctx context.Context, args []string, stdin io.Reader, interacti
 	fs.DurationVar(&opts.Timeout, "timeout", opts.Timeout, "request timeout")
 	fs.BoolVar(&opts.JSON, "json", false, "print JSON")
 	fs.BoolVar(&acknowledge, "acknowledge-unknown", false, "acknowledge an outcome already manually reconciled")
-	fs.BoolVar(&nowRequested, "now", false, "after arming, immediately check fresh weekly usage and use one credit if exhausted")
+	fs.BoolVar(&nowRequested, "now", false, "after arming, immediately check both authorized reset conditions")
 	var provider, account string
 	var providerSet, accountSet, timeoutSet bool
 	fs.StringVar(&provider, "provider", "chatgpt", "chatgpt, claude-code or cliproxy")
@@ -65,6 +68,8 @@ func runResetOnce(ctx context.Context, args []string, stdin io.Reader, interacti
 	}
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
+		case "expiry-lead":
+			leadSet = true
 		case "provider":
 			providerSet = true
 		case "timeout":
@@ -77,6 +82,12 @@ func runResetOnce(ctx context.Context, args []string, stdin io.Reader, interacti
 			opts.PortSet = true
 		}
 	})
+	if beforeExpiry && action != "arm" || leadSet && !beforeExpiry {
+		return errors.New("--before-expiry is only valid for arm and is required with --expiry-lead")
+	}
+	if lead <= 0 || lead%time.Millisecond != 0 || lead.Milliseconds() > model.MaxExpiryLeadMs {
+		return errors.New("--expiry-lead must be a positive whole number of milliseconds up to 24h")
+	}
 	if accountSet && !providerSet {
 		provider = "cliproxy"
 	}
@@ -155,14 +166,19 @@ func runResetOnce(ctx context.Context, args []string, stdin io.Reader, interacti
 	parentCtx := ctx
 	ctx, cancel := context.WithTimeout(ctx, opts.Timeout)
 	defer cancel()
-	state, err := requestResetOnce(ctx, client, u, route, action, confirm, binding, acknowledge)
+	control := model.ResetOnceRequest{Confirm: confirm, AcknowledgeUnknown: acknowledge}
+	if beforeExpiry {
+		ms := lead.Milliseconds()
+		control.ExpiryLeadMs = &ms
+	}
+	state, err := requestResetOnce(ctx, client, u, route, action, binding, control)
 	if err != nil {
 		return err
 	}
 	if action == "arm" && state.Status == "armed" {
 		useNow := nowRequested
 		if !useNow && interactive && !opts.JSON && route == "/v1/chatgpt/reset-once" && cachedChatGPTWeeklyEmpty(ctx, client, u) {
-			if _, err := fmt.Fprint(stdout, "ChatGPT weekly usage is at 0. Use one banked reset now? [y/N] "); err != nil {
+			if _, err := fmt.Fprint(stdout, "ChatGPT has zero weekly quota remaining. Use one banked reset now? [y/N] "); err != nil {
 				return err
 			}
 			line, _ := bufio.NewReader(stdin).ReadString('\n')
@@ -173,7 +189,7 @@ func runResetOnce(ctx context.Context, args []string, stdin io.Reader, interacti
 			// human confirmation must not consume the redemption request budget.
 			nowCtx, cancelNow := context.WithTimeout(parentCtx, max(opts.Timeout, 40*time.Second))
 			defer cancelNow()
-			state, err = requestResetOnce(nowCtx, client, u, route, "use-now", "use-now-chatgpt-reset-once", "", false)
+			state, err = requestResetOnce(nowCtx, client, u, route, "use-now", "", model.ResetOnceRequest{Confirm: "use-now-chatgpt-reset-once"})
 			if err != nil {
 				return err
 			}
@@ -188,7 +204,7 @@ func runResetOnce(ctx context.Context, args []string, stdin io.Reader, interacti
 	return err
 }
 
-func requestResetOnce(ctx context.Context, client *http.Client, origin *url.URL, route, action, confirm, binding string, acknowledge bool) (model.ResetOnceState, error) {
+func requestResetOnce(ctx context.Context, client *http.Client, origin *url.URL, route, action, binding string, control model.ResetOnceRequest) (model.ResetOnceState, error) {
 	u := *origin
 	u.Path = route
 	method := http.MethodGet
@@ -196,10 +212,7 @@ func requestResetOnce(ctx context.Context, client *http.Client, origin *url.URL,
 	if action != "status" {
 		u.Path += "/" + action
 		method = http.MethodPost
-		b, _ := json.Marshal(struct {
-			Confirm            string `json:"confirm"`
-			AcknowledgeUnknown bool   `json:"acknowledgeUnknown,omitempty"`
-		}{confirm, acknowledge})
+		b, _ := json.Marshal(control)
 		body = bytes.NewReader(b)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, u.String(), body)
@@ -208,7 +221,7 @@ func requestResetOnce(ctx context.Context, client *http.Client, origin *url.URL,
 	}
 	if method == http.MethodPost {
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("X-Usagent-Action", confirm)
+		req.Header.Set("X-Usagent-Action", control.Confirm)
 		if binding != "" {
 			req.Header.Set("X-Usagent-Account-Binding", binding)
 		}
@@ -287,6 +300,15 @@ func formatResetOnceLabel(label string, s model.ResetOnceState) string {
 	line := label + " reset-once: " + s.Status
 	if s.Message != "" {
 		line += " — " + strings.Join(strings.Fields(s.Message), " ")
+	}
+	if s.ExpiryTriggerAt > 0 && s.Status == "armed" {
+		line += " Check from " + time.UnixMilli(s.ExpiryTriggerAt).Format(time.RFC3339) + ", credit expires " + time.UnixMilli(s.CreditExpiresAt).Format(time.RFC3339) + "."
+	}
+	switch s.TriggeredBy {
+	case "weekly-zero":
+		line += " Triggered by zero remaining weekly quota."
+	case "credit-expiry":
+		line += " Triggered by credit expiry."
 	}
 	return line
 }

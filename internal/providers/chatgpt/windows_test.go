@@ -30,7 +30,8 @@ func TestWindowLabelsFollowDurationNotPosition(t *testing.T) {
 }
 
 func TestWindowPreservesFractionalRemaining(t *testing.T) {
-	item := windowItem("chatgpt-primary", "ChatGPT", usageWindow{UsedPercent: 99.9, LimitWindowSeconds: 604800}, time.Now(), 1000, 2000)
+	used := 99.9
+	item := windowItem("chatgpt-primary", "ChatGPT", usageWindow{UsedPercent: &used, LimitWindowSeconds: 604800}, time.Now(), 1000, 2000)
 	if math.Abs(item.Remaining-0.1) > 1e-9 || item.PercentUsed != 99.9 {
 		t.Fatalf("fractional quota must not become exhausted: %+v", item)
 	}

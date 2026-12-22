@@ -646,3 +646,28 @@ func keys(m map[string]model.QuotaItem) []string {
 	}
 	return out
 }
+
+func TestResetCheckUsesCreditExpiryOnlyAsPollHint(t *testing.T) {
+	now := time.Date(2031, 4, 5, 6, 0, 0, 0, time.UTC)
+	due := now.Add(10 * time.Minute)
+	expires := due.Add(20 * time.Minute).UnixMilli()
+	soon := now.Add(time.Minute).UnixMilli()
+	target := ResetTarget{Kind: "claude", AuthIndex: "idx-3"}
+	timing := model.ResetTiming{ExpiryLeadMs: 1200000, ExpiryTriggerAt: due.UnixMilli(), CreditExpiresAt: expires}
+	items := []model.QuotaItem{
+		{ID: "cliproxy-claude-idx-3-oauth-weekly-all", State: "fresh", Window: model.Window{ID: "weekly", ResetAt: &soon}, SubscriptionEndsAt: &soon, EffectiveDeadline: &soon, Remaining: 51},
+		{ID: "cliproxy-claude-idx-3-rate-limit-reset-credits", State: "fresh", ExpiresAt: &expires},
+		{ID: "cliproxy-claude-idx-3-fable-reset-credits", State: "fresh", ExpiresAt: &soon},
+	}
+	if target.NeedsCheck(items, timing, now) || !target.NeedsCheck(items, timing, due) || target.NeedsCheck(items, model.ResetTiming{}, due) {
+		t.Fatal("wrong deadline or broadened an existing arm")
+	}
+	items[1].ExpiresAt = &soon
+	if !target.NeedsCheck(items, timing, now) {
+		t.Fatal("missed earlier inventory")
+	}
+	items[0].State = "stale"
+	if target.NeedsCheck(items, timing, due) {
+		t.Fatal("used stale account data")
+	}
+}

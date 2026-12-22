@@ -549,7 +549,7 @@ func resetOnceLines(usage model.Usage) []string {
 		lines = append(lines, formatResetOnceLabel("Claude", *usage.ClaudeResetOnce))
 	}
 	for _, r := range usage.CLIProxyResetOnce {
-		lines = append(lines, formatResetOnceLabel(strings.TrimSpace("CLIProxy "+r.Label), model.ResetOnceState{Status: r.Status, Message: r.Message}))
+		lines = append(lines, formatResetOnceLabel(strings.TrimSpace("CLIProxy "+r.Label), model.ResetOnceState{ResetTiming: r.ResetTiming, Status: r.Status, Message: r.Message}))
 	}
 	return lines
 }

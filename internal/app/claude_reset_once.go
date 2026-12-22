@@ -2,8 +2,6 @@ package app
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -69,21 +67,8 @@ func (a *App) readClaudeResetOnce() (model.ClaudeResetOnce, error) {
 	if err := json.Unmarshal(b, &s); err != nil {
 		return off, err
 	}
-	if s.Version != 1 {
-		return off, errors.New("invalid claude reset-once state version")
-	}
-	switch s.Status {
-	case "armed":
-		if s.AccountID == "" || s.ArmedAt <= 0 || s.CreditID != "" || s.RedeemRequestID != "" {
-			return off, errors.New("invalid armed claude reset-once state")
-		}
-	case "unknown", "consumed":
-		if s.AccountID == "" || s.CreditID == "" || s.RedeemRequestID == "" {
-			return off, errors.New("invalid claude reset-once redemption state")
-		}
-	case "off", "cancelled", "failed":
-	default:
-		return off, errors.New("invalid claude reset-once status")
+	if err := validateResetOnce(s); err != nil {
+		return off, err
 	}
 	return s, nil
 }
@@ -131,7 +116,7 @@ func (a *App) ClaudeResetOnceStatus() model.ClaudeResetOnce {
 	return s
 }
 
-func (a *App) ArmClaudeResetOnce(now time.Time) (model.ClaudeResetOnce, error) {
+func (a *App) ArmClaudeResetOnce(now time.Time, leadMs int64) (model.ClaudeResetOnce, error) {
 	if !a.resetOnceDaemon.Load() {
 		return model.ClaudeResetOnce{}, errors.New("reset-once requires the running daemon")
 	}
@@ -159,11 +144,11 @@ func (a *App) ArmClaudeResetOnce(now time.Time) (model.ClaudeResetOnce, error) {
 	if err != nil {
 		return s, err
 	}
-	if s.Status == "armed" {
-		return s, nil
+	armed, err := armResetOnce(s, account, now, leadMs)
+	if err != nil || armed == s {
+		return s, err
 	}
-	s = model.ClaudeResetOnce{Version: 1, Status: "armed", AccountID: account, ArmedAt: now.UnixMilli(), UpdatedAt: now.UnixMilli(), Message: "Use one reset when the account-wide weekly quota reaches zero; earliest valid expiry first."}
-	return s, a.saveClaudeResetOnce(s)
+	return armed, a.saveClaudeResetOnce(armed)
 }
 
 func (a *App) CancelClaudeResetOnce(acknowledgeUnknown bool, now time.Time) (model.ClaudeResetOnce, error) {
@@ -210,7 +195,8 @@ func (a *App) refreshClaudeResetOnce(ctx context.Context, p *claude.Provider, no
 		a.recordRefresh(p, result, fetchErr, now)
 		return
 	}
-	if s.Status == "unknown" {
+	// A missing credit after its deadline can simply mean it expired.
+	if s.Status == "unknown" && s.ExpiryLeadMs == 0 {
 		a.reconcileUnknownClaudeResetOnce(ctx, p, s, now)
 		return
 	}
@@ -224,49 +210,37 @@ func (a *App) refreshClaudeResetOnce(ctx context.Context, p *claude.Provider, no
 		a.claudeResetOnceFailed(s, err.Error(), now)
 		return
 	}
-	result, exhausted, err := bound.FetchForReset(ctx, now)
-	a.recordRefresh(p, result, err, now)
-	if err != nil || !exhausted {
-		return
-	}
-	credits, err := bound.ListResetCredits(ctx, time.Now())
+	credit, err := a.checkResetTrigger(&s, func() (resetCheck, error) {
+		at := a.resetNow()
+		result, weekly, credits, err := bound.FetchResetUsage(ctx, at)
+		// A rejected reset surface can still return valid quota windows.
+		if len(result.Items) > 0 {
+			a.recordRefresh(p, result, nil, at)
+		} else {
+			a.recordRefresh(p, result, err, at)
+		}
+		return resetCheck{weekly, earliestClaudeResetCredit(credits, weekly, a.resetNow())}, err
+	}, a.saveClaudeResetOnce)
 	if err != nil {
-		a.Logger.Warn("claude reset-once credit listing failed; no redemption", "error", err)
+		a.Logger.Warn("Claude reset-once check stopped", "error", err)
 		return
 	}
-	credit, ok := earliestClaudeResetCredit(credits, time.Now())
-	if !ok {
-		a.claudeResetOnceFailed(s, "No eligible unexpired credit; reset-once disarmed.", now)
-		return
-	}
-	result, exhausted, err = bound.FetchForReset(ctx, time.Now())
-	a.recordRefresh(p, result, err, time.Now())
-	if err != nil || !exhausted {
+	if credit.id == "" {
 		return
 	}
 	if _, _, err = p.BindAccount(s.AccountID); err != nil {
 		a.claudeResetOnceFailed(s, err.Error(), now)
 		return
 	}
-	expiry, _ := time.Parse(time.RFC3339Nano, credit.ExpiresAt)
-	if !expiry.After(time.Now()) {
-		if parsed, err := time.Parse(time.RFC3339, credit.ExpiresAt); err == nil {
-			expiry = parsed
-		}
-	}
-	if !expiry.After(time.Now()) {
-		a.claudeResetOnceFailed(s, "Selected reset credit expired before redemption; disarmed.", now)
-		return
-	}
 	if ctx.Err() != nil {
 		return
 	}
-	if _, err := a.redeemClaudeResetCredit(ctx, bound, s, credit.ID, "", time.Now()); err != nil {
+	if _, err := a.redeemClaudeResetCredit(ctx, bound, s, credit.id, "", a.resetNow()); err != nil {
 		a.Logger.Error("claude reset-once redemption stopped; will not retry an unknown outcome", "error", err)
 		return
 	}
-	result, err = bound.Fetch(ctx, time.Now())
-	a.recordRefresh(p, result, err, time.Now())
+	result, err := bound.Fetch(ctx, a.resetNow())
+	a.recordRefresh(p, result, err, a.resetNow())
 }
 
 func (a *App) reconcileUnknownClaudeResetOnce(ctx context.Context, p *claude.Provider, s model.ClaudeResetOnce, now time.Time) {
@@ -281,7 +255,7 @@ func (a *App) reconcileUnknownClaudeResetOnce(ctx context.Context, p *claude.Pro
 	if err != nil {
 		return
 	}
-	credits, err := bound.ListResetCredits(ctx, time.Now())
+	credits, err := bound.ListResetCredits(ctx, a.resetNow())
 	if err != nil {
 		a.Logger.Warn("claude reset-once reconcile could not list credits; leaving unknown", "error", err)
 		return
@@ -290,7 +264,7 @@ func (a *App) reconcileUnknownClaudeResetOnce(ctx context.Context, p *claude.Pro
 		return
 	}
 	s.Status = "consumed"
-	s.UpdatedAt = time.Now().UnixMilli()
+	s.UpdatedAt = a.resetNow().UnixMilli()
 	s.Message = "One reset consumed; confirmed by missing claimed credit and weekly recovery. Reset-once is disarmed."
 	if err := a.saveClaudeResetOnce(s); err != nil {
 		a.Logger.Error("claude reset-once reconcile not durable; leaving unknown", "error", err)
@@ -307,57 +281,16 @@ func claimedClaudeCreditStillAvailable(credits model.ClaudeResetCreditsResponse,
 	return false
 }
 
-func earliestClaudeResetCredit(credits model.ClaudeResetCreditsResponse, now time.Time) (model.ClaudeResetCredit, bool) {
-	var selected model.ClaudeResetCredit
-	var earliest time.Time
-	if credits.AvailableCount <= 0 {
-		return selected, false
-	}
-	for _, c := range credits.Credits {
-		expires, ok := parseCreditExpiry(c.ExpiresAt)
-		// A Fable reset does not clear the account-wide weekly limit.
-		if c.Status != "available" || c.Kind == claude.ResetKindFable || strings.TrimSpace(c.ID) == "" || !ok || !expires.After(now) {
-			continue
-		}
-		if selected.ID == "" || expires.Before(earliest) || (expires.Equal(earliest) && c.ID < selected.ID) {
-			selected = c
-			earliest = expires
-		}
-	}
-	return selected, selected.ID != ""
-}
-
-func parseCreditExpiry(v string) (time.Time, bool) {
-	if ts, err := time.Parse(time.RFC3339Nano, v); err == nil {
-		return ts, true
-	}
-	if ts, err := time.Parse(time.RFC3339, v); err == nil {
-		return ts, true
-	}
-	return time.Time{}, false
-}
-
 func (a *App) redeemClaudeResetCredit(ctx context.Context, p *claude.Provider, s model.ClaudeResetOnce, creditID, requestID string, now time.Time) (model.ClaudeResetConsumeResponse, error) {
-	if requestID == "" {
-		var id [16]byte
-		if _, err := rand.Read(id[:]); err != nil {
-			return model.ClaudeResetConsumeResponse{}, err
-		}
-		requestID = hex.EncodeToString(id[:])
+	if err := a.claimReset(&s, creditID, requestID, now, a.saveClaudeResetOnce); err != nil {
+		return model.ClaudeResetConsumeResponse{}, err
 	}
-	s.Status = "unknown"
-	s.CreditID, s.RedeemRequestID = creditID, requestID
-	s.UpdatedAt = now.UnixMilli()
-	s.Message = "Redemption started; outcome not yet confirmed. Never auto-retry. Verify the account before acknowledging cancellation."
-	if err := a.saveClaudeResetOnce(s); err != nil {
-		return model.ClaudeResetConsumeResponse{}, fmt.Errorf("claim not durable; no credit sent: %w", err)
-	}
-	res, err := p.ConsumeResetCredit(ctx, creditID, requestID, now)
+	res, err := p.ConsumeResetCredit(ctx, creditID, s.RedeemRequestID, now)
 	if err != nil {
 		return res, fmt.Errorf("redemption outcome unknown; do not retry: %w", err)
 	}
 	s.Status, s.Message = "consumed", "One reset consumed; reset-once is disarmed."
-	s.UpdatedAt = time.Now().UnixMilli()
+	s.UpdatedAt = a.resetNow().UnixMilli()
 	if err := a.saveClaudeResetOnce(s); err != nil {
 		return res, fmt.Errorf("credit consumed but completion not durable; do not retry: %w", err)
 	}
@@ -389,13 +322,14 @@ func (a *App) consumeManualClaudeResetCredit(ctx context.Context, p *claude.Prov
 		return model.ClaudeResetConsumeResponse{}, err
 	}
 	s.AccountID = account
+	s.ResetTiming = model.ResetTiming{}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	res, err := a.redeemClaudeResetCredit(ctx, bound, s, strings.TrimSpace(creditID), requestID, now)
 	if err != nil {
 		return res, err
 	}
-	result, fetchErr := bound.Fetch(ctx, time.Now())
-	a.recordRefresh(p, result, fetchErr, time.Now())
+	result, fetchErr := bound.Fetch(ctx, a.resetNow())
+	a.recordRefresh(p, result, fetchErr, a.resetNow())
 	return res, nil
 }

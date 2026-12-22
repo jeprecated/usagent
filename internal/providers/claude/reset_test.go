@@ -21,7 +21,7 @@ func TestNormalizeCedarEmberResetCredits(t *testing.T) {
 	payload := usagePayload{
 		Limits: []limit{{Kind: "session", Percent: floatPtr(10)}},
 		CedarEmber: &cedarEmber{
-			Eligible: true,
+			Eligible: boolPtr(true),
 			Grants: []cedarGrant{
 				{ID: "grant-a", Label: "Full reset", ResetsLeft: 1, ResetsTotal: 1, StartsAt: "2026-09-22T00:00:00Z", EndsAt: "2026-10-22T00:00:00Z", UsableNow: true, Clears: []string{"five_hour", "seven_day"}},
 			},
@@ -41,7 +41,7 @@ func TestNormalizeSeparatesWeeklyAndFableResets(t *testing.T) {
 	now := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
 	fable := []string{"seven_day_overage_included"}
 	payload := usagePayload{CedarEmber: &cedarEmber{
-		Eligible: true,
+		Eligible: boolPtr(true),
 		Grants: []cedarGrant{
 			{ID: "full-reset-2611", ResetsLeft: 1, EndsAt: "2026-12-10T22:00:00+00:00", UsableNow: true, Clears: []string{"seven_day", "seven_day_overage_included"}},
 			{ID: "launch-2610-fable", ResetsLeft: 1, EndsAt: "2027-03-09T07:59:00+00:00", UsableNow: true, Clears: fable},
@@ -253,3 +253,5 @@ func TestUsageURLMergesCedarEmber(t *testing.T) {
 		t.Fatal("existing query rewritten")
 	}
 }
+
+func boolPtr(v bool) *bool { return &v }

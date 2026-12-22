@@ -1,5 +1,7 @@
 package model
 
+import "time"
+
 type ProviderState string
 
 const (
@@ -76,9 +78,28 @@ type QuotaItem struct {
 	Error                *ItemError `json:"error,omitempty"`
 }
 
+const MaxExpiryLeadMs = int64(24 * time.Hour / time.Millisecond)
+
+type ResetOnceRequest struct {
+	Confirm            string `json:"confirm"`
+	AcknowledgeUnknown bool   `json:"acknowledgeUnknown,omitempty"`
+	ExpiryLeadMs       *int64 `json:"expiryLeadMs,omitempty"`
+}
+
+// ResetTiming contains no account or credit identifiers, so it can also
+// be shown in the public CLIProxy summary.
+type ResetTiming struct {
+	// An absent lead preserves the original zero-remaining-only authorization.
+	ExpiryLeadMs    int64  `json:"expiryLeadMs,omitempty"`
+	CreditExpiresAt int64  `json:"creditExpiresAt,omitempty"`
+	ExpiryTriggerAt int64  `json:"expiryTriggerAt,omitempty"`
+	TriggeredBy     string `json:"triggeredBy,omitempty"`
+}
+
 // ResetOnceState is durable one-shot authorization, not provider config.
 // "unknown" is written BEFORE sending a redemption and is never auto-retried.
 type ResetOnceState struct {
+	ResetTiming
 	Version         int    `json:"version"`
 	Status          string `json:"status"`
 	AccountID       string `json:"accountId,omitempty"`
@@ -109,6 +130,7 @@ type ResetChoice struct {
 
 // CLIProxyResetSummary is safe for the unauthenticated usage view.
 type CLIProxyResetSummary struct {
+	ResetTiming
 	Label   string `json:"label"`
 	Status  string `json:"status"`
 	Message string `json:"message,omitempty"`
@@ -132,11 +154,13 @@ type ProvidersResponse struct {
 }
 
 type ChatGPTResetCredit struct {
-	ID        string `json:"id"`
-	Status    string `json:"status"`
-	Title     string `json:"title,omitempty"`
-	GrantedAt string `json:"grantedAt,omitempty"`
-	ExpiresAt string `json:"expiresAt,omitempty"`
+	UseRequiresLimit bool   `json:"useRequiresLimit,omitempty"`
+	UsableNow        *bool  `json:"usableNow,omitempty"`
+	ID               string `json:"id"`
+	Status           string `json:"status"`
+	Title            string `json:"title,omitempty"`
+	GrantedAt        string `json:"grantedAt,omitempty"`
+	ExpiresAt        string `json:"expiresAt,omitempty"`
 }
 
 type ChatGPTResetCreditsResponse struct {
@@ -159,17 +183,18 @@ type ChatGPTResetConsumeResponse struct {
 }
 
 type ClaudeResetCredit struct {
-	ID          string   `json:"id"`
-	Kind        string   `json:"kind"` // "weekly" or "fable"
-	Status      string   `json:"status"`
-	Title       string   `json:"title,omitempty"`
-	GrantedAt   string   `json:"grantedAt,omitempty"`
-	ExpiresAt   string   `json:"expiresAt,omitempty"`
-	ResetsLeft  int      `json:"resetsLeft,omitempty"`
-	ResetsTotal int      `json:"resetsTotal,omitempty"`
-	Clears      []string `json:"clears,omitempty"`
-	UsableNow   bool     `json:"usableNow,omitempty"`
-	Paused      bool     `json:"paused,omitempty"`
+	UseRequiresLimit bool     `json:"useRequiresLimit,omitempty"`
+	ID               string   `json:"id"`
+	Kind             string   `json:"kind"` // "weekly" or "fable"
+	Status           string   `json:"status"`
+	Title            string   `json:"title,omitempty"`
+	GrantedAt        string   `json:"grantedAt,omitempty"`
+	ExpiresAt        string   `json:"expiresAt,omitempty"`
+	ResetsLeft       int      `json:"resetsLeft,omitempty"`
+	ResetsTotal      int      `json:"resetsTotal,omitempty"`
+	Clears           []string `json:"clears,omitempty"`
+	UsableNow        bool     `json:"usableNow,omitempty"`
+	Paused           bool     `json:"paused,omitempty"`
 }
 
 type ClaudeResetCreditsResponse struct {

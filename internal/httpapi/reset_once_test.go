@@ -186,3 +186,28 @@ func TestResetAccountListIsLoopbackOnly(t *testing.T) {
 		}
 	}
 }
+
+func TestResetExpiryLeadValidation(t *testing.T) {
+	for _, tc := range []struct {
+		action, lead string
+		want         int
+	}{
+		{"arm", "1200000", 200},
+		{"arm", "0", 400},
+		{"arm", "-1", 400},
+		{"arm", "86400001", 400},
+		{"arm", `"20m"`, 400},
+		{"use-now", "1200000", 400},
+		{"cancel", "1200000", 400},
+	} {
+		a, h := resetAPI(t)
+		r := resetRequest(tc.action)
+		r.Body = io.NopCloser(strings.NewReader(fmt.Sprintf(`{"confirm":%q,"expiryLeadMs":%s}`, r.Header.Get("X-Usagent-Action"), tc.lead)))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, r)
+		s := a.ChatGPTResetOnceStatus()
+		if rec.Code != tc.want || tc.want == 200 && s.ExpiryLeadMs != 1200000 || tc.want != 200 && s.Status != "off" {
+			t.Errorf("%+v: %d %s %+v", tc, rec.Code, rec.Body.String(), s)
+		}
+	}
+}

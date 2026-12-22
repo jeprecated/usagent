@@ -199,3 +199,16 @@ func TestResetOnceCLIRejectsUnknownProvider(t *testing.T) {
 		t.Fatal("accepted unknown provider")
 	}
 }
+
+func TestResetExpiryFlags(t *testing.T) {
+	for _, args := range [][]string{
+		{"cancel", "--before-expiry"}, {"status", "--before-expiry"},
+		{"arm", "--expiry-lead", "10m"}, {"arm", "--before-expiry", "--expiry-lead", "0"},
+		{"arm", "--before-expiry", "--expiry-lead", "-1m"}, {"arm", "--before-expiry", "--expiry-lead", "25h"},
+	} {
+		var out bytes.Buffer
+		if err := RunResetOnce(context.Background(), args, &out, &out); err == nil || !strings.Contains(err.Error(), "expiry") {
+			t.Errorf("flags %q got %v", args, err)
+		}
+	}
+}

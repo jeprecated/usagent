@@ -17,3 +17,13 @@ type Provider interface {
 	Label() string
 	Fetch(ctx context.Context, now time.Time) (Result, error)
 }
+
+// WeeklyQuota distinguishes a verified positive balance from missing or stale
+// weekly data. Only raw account-wide windows can authorize reset-once.
+type WeeklyQuota int
+
+const (
+	WeeklyUnknown WeeklyQuota = iota
+	WeeklyRemaining
+	WeeklyExhausted
+)

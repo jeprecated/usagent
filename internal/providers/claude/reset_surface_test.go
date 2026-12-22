@@ -72,8 +72,8 @@ func TestResetCreditsClientSurface(t *testing.T) {
 
 func TestNormalizeResetCreditsGenuineZero(t *testing.T) {
 	for _, block := range []*cedarEmber{
-		{Eligible: true},
-		{Eligible: false, IneligibleReason: "plan"},
+		{Eligible: boolPtr(true)},
+		{Eligible: boolPtr(false), IneligibleReason: "plan"},
 	} {
 		items := Normalize(usagePayload{CedarEmber: block}, time.Now(), 1000, 2000)
 		if len(items) != 1 || items[0].ID != "claude-code-rate-limit-reset-credits" || items[0].Remaining != 0 {

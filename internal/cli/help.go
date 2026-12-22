@@ -135,7 +135,7 @@ Options:
   -h, --help          Show this help
 `
 
-const resetOnceHelp = `usagent reset-once — use one reset when weekly quota reaches zero
+const resetOnceHelp = `usagent reset-once — use one reset at zero remaining weekly quota or before credit expiry
 
 Usage:
   usagent reset-once arm [options]
@@ -153,14 +153,18 @@ CLIProxy accounts:
 
 --account selects one CLIProxy Codex or Claude account by display name or
 auth_index. Arming immediately checks weekly usage and spends one eligible
-reset if already exhausted. Otherwise the account stays armed until exhaustion.
+reset at zero remaining weekly quota. Add --before-expiry to also spend with
+quota left if the provider permits it. The first condition wins. For example,
+  usagent reset-once arm --account NAME --before-expiry --expiry-lead 20m
+The lead applies to the credit itself. Choose more than one poll interval.
+Cancel an existing arm before changing its trigger or lead.
 
 Uses the earliest-expiring eligible credit, then disarms. Repeated arm commands
 never stack credits. Authorization survives daemon restarts. Only the running
 daemon can redeem automatically; local usage refreshes never spend. Control it
 through a direct loopback connection; remote usage readers remain supported.
 The check runs on the normal provider refresh cadence. For ChatGPT, interactive
-arm offers immediate use when cached weekly usage is zero; confirmation makes
+arm offers immediate use when cached weekly quota reaches zero; confirmation makes
 the daemon recheck live usage before spending. In scripts, use arm --now to
 explicitly request the same immediate check. No recurring-auto-reset config
 or allowResetConsume change is needed. Provider toggles are independent.
@@ -168,6 +172,8 @@ or allowResetConsume change is needed. Provider toggles are independent.
 Options:
   --provider NAME        chatgpt (default in scripts), claude-code or cliproxy
   --account NAME         Skip the picker (required for CLIProxy scripts/JSON)
+  --before-expiry        Arm only: also spend before the eligible credit expires
+  --expiry-lead DURATION With --before-expiry (default 20m, maximum 24h)
   --now                  ChatGPT arm: run a fresh spend check immediately
   --config PATH          YAML config file
   --daemon-url URL       Local daemon HTTP(S) origin (no remote/fallback)

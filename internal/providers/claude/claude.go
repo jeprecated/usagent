@@ -74,7 +74,7 @@ type usagePayload struct {
 }
 
 type cedarEmber struct {
-	Eligible         bool         `json:"eligible"`
+	Eligible         *bool        `json:"eligible"`
 	IneligibleReason string       `json:"ineligible_reason"`
 	AtLimit          bool         `json:"at_limit"`
 	Exhausted        []string     `json:"exhausted"`
@@ -261,17 +261,27 @@ func (p *Provider) ListResetCredits(ctx context.Context, now time.Time) (model.C
 	return resetCredits(payload, now)
 }
 
-// ResetUsageJSON checks the raw account-wide limit and weekly grant inventory.
-func ResetUsageJSON(body []byte, now time.Time) (bool, model.ClaudeResetCreditsResponse, error) {
+// FetchResetUsage takes the weekly window and grants from the same response.
+func (p *Provider) FetchResetUsage(ctx context.Context, now time.Time) (providers.Result, providers.WeeklyQuota, model.ClaudeResetCreditsResponse, error) {
+	payload, result, err := p.loadUsage(ctx, now)
+	if err != nil {
+		return result, providers.WeeklyUnknown, model.ClaudeResetCreditsResponse{}, err
+	}
+	weekly, credits, err := resetUsage(payload, now)
+	return result, weekly, credits, err
+}
+
+func ResetUsageJSON(body []byte, now time.Time) (providers.WeeklyQuota, model.ClaudeResetCreditsResponse, error) {
 	var payload usagePayload
 	if err := json.Unmarshal(body, &payload); err != nil {
-		return false, model.ClaudeResetCreditsResponse{}, err
+		return providers.WeeklyUnknown, model.ClaudeResetCreditsResponse{}, err
 	}
-	if !weeklyExhausted(payload, now) {
-		return false, model.ClaudeResetCreditsResponse{}, nil
-	}
+	return resetUsage(payload, now)
+}
+
+func resetUsage(payload usagePayload, now time.Time) (providers.WeeklyQuota, model.ClaudeResetCreditsResponse, error) {
 	credits, err := resetCredits(payload, now)
-	return true, credits, err
+	return weeklyQuota(payload, now), credits, err
 }
 
 func resetCredits(payload usagePayload, now time.Time) (model.ClaudeResetCreditsResponse, error) {
@@ -848,12 +858,22 @@ func resetCreditsItem(block *cedarEmber, kind string, now time.Time, refreshMs, 
 }
 
 func weeklyExhausted(payload usagePayload, now time.Time) bool {
+	return weeklyQuota(payload, now) == providers.WeeklyExhausted
+}
+
+func weeklyQuota(payload usagePayload, now time.Time) providers.WeeklyQuota {
 	weekly := findLimit(payload, "weekly_all", false)
-	if weekly == nil {
-		return false
+	if weekly == nil || (weekly.Percent == nil && weekly.Utilization == nil) || percent(*weekly) < 0 {
+		return providers.WeeklyUnknown
 	}
 	reset := parseResetAt(weekly.ResetsAt)
-	return percent(*weekly) >= 100 && reset != nil && *reset > now.UnixMilli()
+	if reset == nil || *reset <= now.UnixMilli() {
+		return providers.WeeklyUnknown
+	}
+	if percent(*weekly) >= 100 {
+		return providers.WeeklyExhausted
+	}
+	return providers.WeeklyRemaining
 }
 
 func normalizeResetCredits(block *cedarEmber, now time.Time) model.ClaudeResetCreditsResponse {
@@ -861,21 +881,26 @@ func normalizeResetCredits(block *cedarEmber, now time.Time) model.ClaudeResetCr
 	if block == nil {
 		return res
 	}
-	res.Eligible = block.Eligible
+	res.Eligible = block.Eligible != nil && *block.Eligible
 	res.NextGrantID = strings.TrimSpace(block.NextGrantID)
 	for _, g := range block.Grants {
 		credit := model.ClaudeResetCredit{
-			ID:          g.ID,
-			Kind:        grantKind(g),
-			Status:      grantStatus(g, now),
-			Title:       g.Label,
-			GrantedAt:   g.StartsAt,
-			ExpiresAt:   g.EndsAt,
-			ResetsLeft:  g.ResetsLeft,
-			ResetsTotal: g.ResetsTotal,
-			Clears:      g.Clears,
-			UsableNow:   g.UsableNow,
-			Paused:      g.Paused,
+			ID:               g.ID,
+			Kind:             grantKind(g),
+			Status:           grantStatus(g, now),
+			Title:            g.Label,
+			GrantedAt:        g.StartsAt,
+			ExpiresAt:        g.EndsAt,
+			ResetsLeft:       g.ResetsLeft,
+			ResetsTotal:      g.ResetsTotal,
+			Clears:           g.Clears,
+			UsableNow:        g.UsableNow,
+			UseRequiresLimit: g.UseRequiresLimit,
+			Paused:           g.Paused,
+		}
+		// Older responses omit the program flag and report usability per grant.
+		if credit.Status == "available" && ((block.Eligible != nil && !*block.Eligible) || block.IneligibleReason != "") {
+			credit.Status = "unavailable"
 		}
 		if credit.Status == "available" {
 			res.AvailableCount += g.ResetsLeft
@@ -924,6 +949,9 @@ func grantStatus(g cedarGrant, now time.Time) string {
 	}
 	if g.Paused {
 		return "paused"
+	}
+	if starts, ok := parseFlexibleTime(g.StartsAt); ok && starts.After(now) {
+		return "unavailable"
 	}
 	if expires, ok := parseFlexibleTime(g.EndsAt); ok && !expires.After(now) {
 		return "expired"

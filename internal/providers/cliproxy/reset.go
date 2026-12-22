@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/jeprecated/usagent/internal/model"
+	"github.com/jeprecated/usagent/internal/providers"
 	"github.com/jeprecated/usagent/internal/providers/chatgpt"
 	"github.com/jeprecated/usagent/internal/providers/claude"
 )
@@ -35,14 +36,26 @@ func (t ResetTarget) Label() string {
 }
 
 // A normalized row can trigger a live check, never authorize spending.
-func (t ResetTarget) NeedsCheck(items []model.QuotaItem) bool {
+func (t ResetTarget) NeedsCheck(items []model.QuotaItem, timing model.ResetTiming, now time.Time) bool {
 	prefix := "cliproxy-" + t.Kind + "-" + stableID(t.AuthIndex) + "-"
+	var weekly, unchanged bool
 	for _, item := range items {
-		if strings.HasPrefix(item.ID, prefix) && item.Window.ID == "weekly" && item.Remaining <= 0 && item.State == "fresh" {
-			return true
+		if item.State != "fresh" || !strings.HasPrefix(item.ID, prefix) {
+			continue
+		}
+		if item.Window.ID == "weekly" {
+			if item.Remaining <= 0 {
+				return true
+			}
+			weekly = true
+		}
+		if item.ID == prefix+"rate-limit-reset-credits" && item.ExpiresAt != nil {
+			unchanged = *item.ExpiresAt == timing.CreditExpiresAt
 		}
 	}
-	return false
+	// Avoid repeating account and credit requests when the ordinary poll
+	// already agrees with a distant deadline. Recheck changes and missing hints.
+	return weekly && timing.ExpiryLeadMs > 0 && (!unchanged || now.UnixMilli() >= timing.ExpiryTriggerAt)
 }
 
 // A user may leave the menu open while credentials change. Compare this
@@ -161,16 +174,16 @@ func (p *Provider) BindResetAccount(ctx context.Context, selector string, expect
 }
 
 // Check fetches raw, account-wide weekly usage. Claude includes grants in usage.
-func (b *ResetAccount) Check(ctx context.Context) (bool, model.ClaudeResetCreditsResponse, error) {
+func (b *ResetAccount) Check(ctx context.Context) (providers.WeeklyQuota, model.ClaudeResetCreditsResponse, error) {
 	body, err := b.provider.upstream(ctx, b.key, b.acct, usageRequest(b.acct))
 	if err != nil {
-		return false, model.ClaudeResetCreditsResponse{}, err
+		return providers.WeeklyUnknown, model.ClaudeResetCreditsResponse{}, err
 	}
 	if b.Target.Kind == "claude" {
 		return claude.ResetUsageJSON(body, time.Now())
 	}
-	exhausted, err := chatgpt.WeeklyExhaustedJSON(body)
-	return exhausted, model.ClaudeResetCreditsResponse{}, err
+	weekly, err := chatgpt.WeeklyQuotaJSON(body)
+	return weekly, model.ClaudeResetCreditsResponse{}, err
 }
 
 func (b *ResetAccount) CodexCredits(ctx context.Context) (model.ChatGPTResetCreditsResponse, error) {
