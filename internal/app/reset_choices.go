@@ -14,10 +14,10 @@ import (
 func (a *App) ResetChoices(ctx context.Context) ([]model.ResetChoice, error) {
 	choices := []model.ResetChoice{}
 	if a.chatGPTProvider() != nil {
-		choices = append(choices, model.ResetChoice{Provider: "chatgpt", Label: "ChatGPT (direct)", Status: a.ChatGPTResetOnceStatus().Status})
+		choices = append(choices, a.withResetState(model.ResetChoice{Provider: "chatgpt", Label: "ChatGPT (direct)"}, a.ChatGPTResetOnceStatus()))
 	}
 	if a.claudeProvider() != nil {
-		choices = append(choices, model.ResetChoice{Provider: "claude-code", Label: "Claude (direct)", Status: a.ClaudeResetOnceStatus().Status, ExpiryLeadMs: model.DefaultExpiryLeadMs})
+		choices = append(choices, a.withResetState(model.ResetChoice{Provider: "claude-code", Label: "Claude (direct)", ArmLeadMs: model.DefaultExpiryLeadMs}, a.ClaudeResetOnceStatus()))
 	}
 	snap := a.Store.Snapshot(time.Now(), []model.Provider{{ID: "chatgpt"}, {ID: "claude-code"}, {ID: cliproxy.ProviderID}})
 	for i := range choices {
@@ -51,17 +51,27 @@ func (a *App) ResetChoices(ctx context.Context) ([]model.ResetChoice, error) {
 			return nil, err
 		}
 		for _, row := range rows {
-			if r := states[row.Account]; r != nil {
-				row.Status = r.State.Status
-				delete(states, row.Account)
+			r := states[row.Account]
+			if r == nil {
+				if row.Limit != "" && (row.Resets == nil || *row.Resets == 0) {
+					continue // Fable resets only get a row when there is one to arm.
+				}
+				r = &proxyReset{State: model.ResetOnceState{Status: "off"}}
 			}
-			choices = append(choices, row)
+			delete(states, row.Account)
+			choices = append(choices, a.withResetState(row, r.State))
 		}
 	}
 	// Removed credentials can still have an outstanding authorization.
 	for _, r := range states {
-		choices = append(choices, model.ResetChoice{Provider: cliproxy.ProviderID, Account: r.Target.AuthIndex, Label: r.Target.Label() + " (removed)", Status: r.State.Status, SavedOnly: true})
+		choices = append(choices, a.withResetState(model.ResetChoice{Provider: cliproxy.ProviderID, Account: r.Target.Key(), Label: r.Target.Label() + " (removed)", SavedOnly: true}, r.State))
 	}
 	sort.Slice(choices, func(i, j int) bool { return choices[i].Label < choices[j].Label })
 	return choices, nil
+}
+
+func (a *App) withResetState(c model.ResetChoice, s model.ResetOnceState) model.ResetChoice {
+	c.Status, c.Message = s.Status, s.Explain(a.resetNow())
+	c.ZeroOnly = s.Status == "armed" && s.ExpiryLeadMs == 0
+	return c
 }

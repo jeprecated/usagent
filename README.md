@@ -301,7 +301,14 @@ providers:
 
 In a terminal, run `usagent reset-once arm`, `status`, or `cancel` to choose among the daemon’s accounts. Use **↑/↓** or **j/k** to move, **Enter** to select, and **Esc** or **q** to quit without changing anything. With only one eligible account the command proceeds immediately. Add `--provider cliproxy` to restrict the list to CLIProxy.
 
-The picker shows cached weekly quota left, weekly reset credits, when the next one expires and the saved reset status. For `arm` it also says what will trigger the selected account. A dash means no fresh value is available. The daemon checks live usage before spending.
+The picker shows cached quota left, reset credits, when the next one expires and the saved reset status. Below the table it says when the selected account's reset will be used, before you press Enter. A dash means no fresh value is available. The daemon checks live usage before spending. `arm` and `status` then print the plan:
+
+```text
+CLIProxy Claude Work reset-once: armed
+One reset will be used when weekly quota hits 0% or soon after Fri Dec 25 08:39 CET, whichever comes first. It expires Fri Dec 25 08:59 CET.
+```
+
+A Claude account with banked Fable resets gets a second row, such as `Claude Work Fable`. It is armed on its own, spends only Fable resets and follows Fable quota instead of weekly quota. Its `--account` name is `Work Fable`.
 
 To skip the picker, use the account name shown in `usagent usage` or the exact CLIProxy `auth_index`. CLIProxy commands require `--account` with `--json` or redirected input or output. Without a provider or account, noninteractive commands still default to ChatGPT. The `--account` option implies `--provider cliproxy`. The running daemon and CLI must both support this option. Only the CLIProxy provider needs to be enabled.
 
@@ -312,7 +319,7 @@ usagent reset-once status --account Work
 usagent reset-once cancel --account Personal
 ```
 
-**Arming can spend a credit immediately**, including in scripts. The daemon checks live account-wide weekly usage twice before redeeming. It spends the earliest-expiring eligible reset at zero remaining weekly quota, or for Claude also [shortly before it expires](#spend-before-a-reset-credit-expires), and disarms. While waiting it stays armed across daemon restarts and checks on normal CLIProxy refreshes. A 5h limit or a model-specific limit cannot trigger redemption. Claude Fable grants are skipped. If the weekly limit is exhausted with no eligible credit, the account disarms with status `failed`.
+**Arming can spend a credit immediately**, including in scripts. The daemon checks live account-wide weekly usage twice before redeeming. It spends the earliest-expiring eligible reset at zero remaining weekly quota, or for Claude also [shortly before it expires](#spend-before-a-reset-credit-expires), and disarms. While waiting it stays armed across daemon restarts and checks on normal CLIProxy refreshes. A 5h limit or a model-specific limit cannot trigger redemption, except Fable's limit on a Fable arm. With no eligible credit the arm waits for the next one, even at zero remaining.
 
 Each authorization is bound to the credential index and the ChatGPT account ID or Claude organization UUID. Ambiguous names are rejected. Repeated arms of an armed account recheck usage without stacking credits. `usagent usage` shows each saved status. Status and cancellation also work with the stored name or index while CLIProxy is offline.
 
@@ -331,13 +338,13 @@ usagent reset-once status --account Work --json
 usagent reset-once cancel --account Work
 ```
 
-The same options work with direct `--provider claude-code` and `--provider chatgpt` accounts. Direct accounts normally check on their next scheduled refresh. For a direct ChatGPT arm, `--now` also requests an immediate check. Saved arms keep their original trigger. Running `arm` again adds expiry to a Claude arm that lacks it. Cancel the arm before any other change to its trigger or lead.
+The same options work with direct `--provider claude-code` and `--provider chatgpt` accounts. Direct accounts normally check on their next scheduled refresh. For a direct ChatGPT arm, `--now` also requests an immediate check. Saved arms keep their original trigger. Running `arm` again adds expiry to an arm that lacks it, by default for Claude and with `--before-expiry` for the others. Cancel an arm before changing its lead.
 
 The daemon checks on normal polls, typically every 5 minutes for CLIProxy and ChatGPT and every 15 minutes for direct Claude. For example, a credit expiring at 08:59 CET becomes eligible from 08:39 CET with the default lead. Use `--before-expiry --expiry-lead 35m` for a 30-minute poll interval. Choose a positive duration longer than the poll interval, up to 24h. Downtime, backoff or a short lead can cause a missed window.
 
-The daemon selects the earliest-expiring credit eligible for the current quota and checks it again before spending. Only the credit's own expiry sets the deadline. The weekly refill and subscription end have no effect on that deadline. Expired credits and credits without a valid expiry are skipped. Claude grants must be usable and clear the account-wide weekly limit. A credit requiring exhaustion can only be used at zero remaining. With quota left and no eligible early reset, the arm keeps waiting.
+The daemon selects the earliest-expiring credit eligible for the current quota and checks it again before spending. Only the credit's own expiry sets the deadline. The weekly refill and subscription end have no effect on that deadline. Expired credits and credits without a valid expiry are skipped. Claude grants must be usable and clear the limit the arm follows. A credit requiring exhaustion can only be used at zero remaining. With quota left and no eligible early reset, the arm keeps waiting.
 
-Status shows the last observed trigger time and credit expiry when known. In JSON, `expiryLeadMs` is the lead, `expiryTriggerAt` and `creditExpiresAt` are Unix milliseconds, and `triggeredBy` records `weekly-zero` or `credit-expiry` on a claim. A missing deadline can mean the first check is pending or no credit permits early use. Status never calls a provider. If redemption is uncertain, the arm stays `unknown` until manually reconciled. A credit can disappear simply by expiring.
+Status says when the reset will be used, going by the last check. In JSON, `message` holds that text, `limit` is `fable` on a Fable arm, `noCredit` means there is nothing usable yet, `expiryLeadMs` is the lead, `expiryTriggerAt` and `creditExpiresAt` are Unix milliseconds, and `triggeredBy` records `weekly-zero` or `credit-expiry` on a claim. A missing deadline can mean the first check is pending or no credit permits early use. Status never calls a provider. If redemption is uncertain, the arm stays `unknown` until manually reconciled. A credit can disappear simply by expiring.
 
 On all three loopback arm endpoints, `expiryLeadMs` in the confirmed JSON body sets the lead, for example `1200000` for 20 minutes. Without it, Claude uses 20 minutes, and Codex and ChatGPT spend at zero remaining only. The daemon applies these defaults, so update it as well as the CLI.
 

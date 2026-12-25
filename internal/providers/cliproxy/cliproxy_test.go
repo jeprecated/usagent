@@ -656,7 +656,7 @@ func TestResetCheckUsesCreditExpiryOnlyAsPollHint(t *testing.T) {
 	timing := model.ResetTiming{ExpiryLeadMs: 1200000, ExpiryTriggerAt: due.UnixMilli(), CreditExpiresAt: expires}
 	items := []model.QuotaItem{
 		{ID: "cliproxy-claude-idx-3-oauth-weekly-all", State: "fresh", Window: model.Window{ID: "weekly", ResetAt: &soon}, SubscriptionEndsAt: &soon, EffectiveDeadline: &soon, Remaining: 51},
-		{ID: "cliproxy-claude-idx-3-rate-limit-reset-credits", State: "fresh", ExpiresAt: &expires},
+		{ID: "cliproxy-claude-idx-3-rate-limit-reset-credits", State: "fresh", Window: model.Window{ID: "resetCredits"}, ExpiresAt: &expires},
 		{ID: "cliproxy-claude-idx-3-fable-reset-credits", State: "fresh", ExpiresAt: &soon},
 	}
 	if target.NeedsCheck(items, timing, now) || !target.NeedsCheck(items, timing, due) || target.NeedsCheck(items, model.ResetTiming{}, due) {
@@ -666,17 +666,26 @@ func TestResetCheckUsesCreditExpiryOnlyAsPollHint(t *testing.T) {
 	if !target.NeedsCheck(items, timing, now) {
 		t.Fatal("missed earlier inventory")
 	}
-	noCredit := model.ResetTiming{ExpiryLeadMs: 1200000}
+	noCredit := model.ResetTiming{ExpiryLeadMs: 1200000, NoCredit: true}
 	items[1].ExpiresAt = nil
-	if target.NeedsCheck(items, noCredit, due) {
-		t.Fatal("kept checking an account with no credit to expire")
-	}
 	if !target.NeedsCheck(items, timing, now) {
 		t.Fatal("missed a credit that disappeared")
 	}
+	for _, left := range []float64{0, 51} {
+		items[0].Remaining = left
+		if target.NeedsCheck(items, noCredit, due) {
+			t.Fatalf("kept checking with nothing to use at %g%%", left)
+		}
+	}
 	items[1].Remaining = 1
 	if !target.NeedsCheck(items, noCredit, now) {
-		t.Fatal("ignored a credit without a known expiry")
+		t.Fatal("missed a new credit")
+	}
+	fable := target
+	fable.Limit = model.LimitFable
+	items = append(items, model.QuotaItem{ID: "cliproxy-claude-idx-3-oauth-fable-weekly", State: "fresh", Window: model.Window{ID: "fableWeekly"}})
+	if !fable.NeedsCheck(items, model.ResetTiming{}, now) || target.NeedsCheck(items, model.ResetTiming{}, now) {
+		t.Fatal("Fable at zero must wake the Fable arm only")
 	}
 	items[0].State = "stale"
 	if target.NeedsCheck(items, timing, due) {

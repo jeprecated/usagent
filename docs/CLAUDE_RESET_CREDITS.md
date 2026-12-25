@@ -172,7 +172,7 @@ Only usable, unpaused weekly grants with resets left can be spent. Grants with `
 
 The ChatGPT toggle is independent and remains the default for scripts when `--provider` and `--account` are omitted. Authorization is stored next to the snapshot as `snapshot.json.claude-reset-once.json`.
 
-Selection rule: the available, unexpired weekly grant with the earliest `expiresAt`. Fable resets are never spent, because they do not clear the weekly limit. Grants with missing or invalid expiry are skipped. The selected grant ID and a request ID are persisted **before** the consume POST.
+Selection rule: the available, unexpired weekly grant with the earliest `expiresAt`. A weekly arm never spends Fable resets, because they do not clear the weekly limit. On CLIProxy accounts, Fable resets can be [armed on their own](../README.md#one-reset-per-cliproxy-account). Grants with missing or invalid expiry are skipped. The selected grant ID and a request ID are persisted **before** the consume POST.
 
 `allowResetConsume` is **not** required for `reset-once`. Manual consume still requires that config flag.
 

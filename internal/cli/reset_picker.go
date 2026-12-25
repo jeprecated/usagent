@@ -58,6 +58,7 @@ func loadResetChoices(ctx context.Context, client *http.Client, origin *url.URL,
 		}
 		row.Label = cleanPickerText(row.Label)
 		row.Status = cleanPickerText(row.Status)
+		row.Message = cleanPickerText(row.Message)
 		choices = append(choices, row)
 	}
 	if len(choices) == 0 {
@@ -184,8 +185,8 @@ func renderResetPicker(rows []model.ResetChoice, action string, selected, width,
 	}
 	title := map[string]string{"arm": "Arm one reset", "cancel": "Cancel reset", "status": "Reset status"}[action]
 	line(fmt.Sprintf("  %s   ·   %d/%d", title, selected+1, len(rows)), ansiBold+ansiCyan)
-	compact := width < 62
-	cols := min(42, width-51)
+	compact := width < 66
+	cols := min(42, width-54)
 	if compact {
 		cols = max(8, width-15)
 	}
@@ -208,7 +209,16 @@ func renderResetPicker(rows []model.ResetChoice, action string, selected, width,
 		line("", "")
 	}
 	line(rowText(" ", "ACCOUNT", "WEEK LEFT", "RESETS", "EXPIRES", "STATUS"), ansiDim)
-	count := min(len(rows), max(1, height-7))
+	hint := rows[selected].Message
+	if action == "arm" {
+		hint = armPreview(rows[selected], time.Now())
+	}
+	hints := wrapWords(hint, max(8, width-3))
+	if room := max(1, height-7); len(hints) > room {
+		hints = hints[:room]
+		hints[room-1] += "…"
+	}
+	count := min(len(rows), max(1, height-6-len(hints)))
 	start := min(max(0, selected-count/2), len(rows)-count)
 	for i := start; i < start+count; i++ {
 		r := rows[i]
@@ -222,29 +232,73 @@ func renderResetPicker(rows []model.ResetChoice, action string, selected, width,
 		if r.ResetExpiresAt != nil {
 			expires = time.UnixMilli(*r.ResetExpiresAt).Format("Jan _2 15:04")
 		}
+		status := r.Status
+		if r.ZeroOnly {
+			status += ", 0% only"
+		}
 		marker, style := " ", ""
 		if i == selected {
 			marker, style = "›", ansiBold+ansiCyan
 		}
-		line(rowText(marker, r.Label, weekly, credits, expires, r.Status), style)
+		line(rowText(marker, r.Label, weekly, credits, expires, status), style)
 	}
 	if height >= 10 {
 		line("", "")
 	}
-	if action == "arm" {
-		hint := "  Uses one reset at 0% left"
-		if rows[selected].ExpiryLeadMs > 0 {
-			hint += " or shortly before it expires"
-		}
-		if rows[selected].Provider == "cliproxy" {
-			hint += ", now if already due"
-		}
-		hint += "."
-		if rows[selected].ExpiryLeadMs == 0 {
-			hint += " --before-expiry adds expiry."
-		}
-		line(hint, ansiYellow)
+	for _, h := range hints {
+		line("  "+h, ansiYellow)
 	}
 	line("  ↑/↓ or j/k   Enter select   Esc/q quit", ansiDim)
 	return screen.String()
+}
+
+// armPreview says what Enter does and when the reset would then be used. It
+// goes by the row's cached hints. The daemon checks live before spending.
+func armPreview(r model.ResetChoice, now time.Time) string {
+	if r.Status == "unknown" {
+		return r.Message
+	}
+	if r.Status == "armed" && (r.ArmLeadMs == 0 || !r.ZeroOnly) {
+		return "Already armed. " + r.Message
+	}
+	s := model.ResetOnceState{Status: "armed"}
+	s.Limit, s.ExpiryLeadMs = r.Limit, r.ArmLeadMs
+	s.NoCredit = r.Resets != nil && *r.Resets == 0
+	if r.ResetExpiresAt != nil {
+		s.CreditExpiresAt = *r.ResetExpiresAt
+		if r.ArmLeadMs > 0 {
+			s.ExpiryTriggerAt = s.CreditExpiresAt - r.ArmLeadMs
+		}
+	}
+	usable := !s.NoCredit && (s.CreditExpiresAt == 0 || s.CreditExpiresAt > now.UnixMilli())
+	if usable && r.Provider == "cliproxy" {
+		// CLIProxy accounts are checked as soon as they are armed.
+		if r.WeeklyRemaining != nil && *r.WeeklyRemaining <= 0 {
+			return "Enter uses one reset right away, because this quota is at 0%."
+		}
+		if s.ExpiryTriggerAt > 0 && now.UnixMilli() >= s.ExpiryTriggerAt {
+			return "Enter uses one reset right away, because it is about to expire."
+		}
+	}
+	text := "Enter arms it. "
+	if r.Status == "armed" {
+		text = "Armed for 0% only. Enter adds expiry. "
+	}
+	text += s.Explain(now)
+	if r.ArmLeadMs == 0 {
+		text += " Add --before-expiry to prevent that."
+	}
+	return text
+}
+
+func wrapWords(text string, width int) []string {
+	var lines []string
+	for _, word := range strings.Fields(text) {
+		if n := len(lines); n > 0 && utf8.RuneCountInString(lines[n-1])+1+utf8.RuneCountInString(word) <= width {
+			lines[n-1] += " " + word
+		} else {
+			lines = append(lines, word)
+		}
+	}
+	return lines
 }

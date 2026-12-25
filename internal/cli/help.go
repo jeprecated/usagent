@@ -158,8 +158,12 @@ reset at zero remaining weekly quota. Claude accounts also spend one in the last
 --before-expiry to do the same. The first condition wins. To set the lead,
   usagent reset-once arm --account NAME --before-expiry --expiry-lead 35m
 The lead applies to the credit itself. Choose more than one poll interval.
-Arming again adds expiry to an older Claude arm that lacks it. Otherwise, cancel
-an existing arm before changing its trigger or lead.
+Arming again adds expiry to an arm that lacks it. Cancel an arm before changing
+its lead.
+
+The picker, arm and status all say when the reset will be used. With no usable
+reset, an arm waits for the next one. A Claude account's Fable resets are armed
+on their own, as "NAME Fable", and follow Fable quota instead of weekly quota.
 
 Uses the earliest-expiring eligible credit, then disarms. Repeated arm commands
 never stack credits. Authorization survives daemon restarts. Only the running

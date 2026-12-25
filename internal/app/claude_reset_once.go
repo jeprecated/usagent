@@ -113,6 +113,7 @@ func (a *App) ClaudeResetOnceStatus() model.ClaudeResetOnce {
 	if err != nil {
 		return model.ClaudeResetOnce{Version: 1, Status: "blocked", Message: "Cannot read valid reset-once state; no automatic redemption: " + err.Error()}
 	}
+	s.Message = s.Explain(a.resetNow())
 	return s
 }
 
@@ -220,7 +221,7 @@ func (a *App) refreshClaudeResetOnce(ctx context.Context, p *claude.Provider, no
 		} else {
 			a.recordRefresh(p, result, err, at)
 		}
-		return resetCheck{weekly, earliestClaudeResetCredit(credits, weekly, a.resetNow())}, err
+		return resetCheck{weekly, earliestClaudeResetCredit(credits, "", weekly, a.resetNow())}, err
 	}, a.saveClaudeResetOnce)
 	if err != nil {
 		a.Logger.Warn("Claude reset-once check stopped", "error", err)
@@ -266,7 +267,7 @@ func (a *App) reconcileUnknownClaudeResetOnce(ctx context.Context, p *claude.Pro
 	}
 	s.Status = "consumed"
 	s.UpdatedAt = a.resetNow().UnixMilli()
-	s.Message = "One reset consumed; confirmed by missing claimed credit and weekly recovery. Reset-once is disarmed."
+	s.Message = ""
 	if err := a.saveClaudeResetOnce(s); err != nil {
 		a.Logger.Error("claude reset-once reconcile not durable; leaving unknown", "error", err)
 		return
@@ -290,7 +291,7 @@ func (a *App) redeemClaudeResetCredit(ctx context.Context, p *claude.Provider, s
 	if err != nil {
 		return res, fmt.Errorf("redemption outcome unknown; do not retry: %w", err)
 	}
-	s.Status, s.Message = "consumed", "One reset consumed; reset-once is disarmed."
+	s.Status, s.Message = "consumed", ""
 	s.UpdatedAt = a.resetNow().UnixMilli()
 	if err := a.saveClaudeResetOnce(s); err != nil {
 		return res, fmt.Errorf("credit consumed but completion not durable; do not retry: %w", err)

@@ -27,9 +27,9 @@ func TestResetAccountPicker(t *testing.T) {
 		action, keys, want string
 	}{
 		{"arm", "\x1b[A\r", "CLIProxy Codex OSD reset-once: armed"},
-		{"status", "jj\n", "CLIProxy Codex OSD reset-once: armed"},
+		{"status", "jjj\n", "CLIProxy Codex OSD reset-once: armed"},
 		{"cancel", "k\r", "CLIProxy Codex OSD reset-once: cancelled"},
-		{"arm", "\x1b[B\r", "CLIProxy Codex OJ reset-once: consumed"},
+		{"arm", "\x1b[B\x1b[B\r", "CLIProxy Codex OJ reset-once: consumed"},
 	} {
 		out, err := f.pick(tc.keys, tc.action)
 		if err != nil {
@@ -55,7 +55,7 @@ func TestResetPickerAbortAndExplicitAccount(t *testing.T) {
 	f := newResetProxy(t)
 	for _, keys := range []string{"q", "\x1b", "\x03", "j\x1b"} {
 		out, err := f.pick(keys, "arm", "--provider", "cliproxy")
-		if err != nil || !strings.Contains(out, "Enter select") || !strings.HasSuffix(out, "\x1b[?1049l") {
+		if err != nil || !strings.Contains(out, "Enter select") || strings.Contains(out, "Fable") || !strings.HasSuffix(out, "\x1b[?1049l") {
 			t.Fatalf("abort: %q, %v", out, err)
 		}
 	}
@@ -112,22 +112,68 @@ func TestResetPickerNoninteractive(t *testing.T) {
 	}
 }
 
-func TestResetPickerSaysWhatArmingCovers(t *testing.T) {
-	const both, zeroOnly = "0% left or shortly before it expires, now if already due.", "0% left, now if already due. --before-expiry adds expiry."
+func TestResetPickerSaysWhenTheResetIsUsed(t *testing.T) {
 	f := newResetProxy(t)
 	refreshProxy(f.daemon)
 	for _, tc := range []struct {
-		keys, want, reject string
-		args               []string
+		keys, want string
+		args       []string
 	}{
-		{"q", both, zeroOnly, []string{"arm"}}, // Claude sorts first.
-		{"jq", zeroOnly, "", []string{"arm"}},
-		{"jq", both, zeroOnly, []string{"arm", "--before-expiry"}},
-		{"jq", "Enter select", "Uses one reset", []string{"status"}},
+		{"q", "Enter uses one reset right away, because this quota is at 0%.", []string{"arm"}},
+		{"jq", "Enter arms it. One reset will be used when Fable quota hits 0% or soon after ", []string{"arm"}},
+		{"jjjq", "Enter arms it. One reset will be used only when weekly quota hits 0%. Otherwise it can expire unused. Add --before-expiry to prevent that.", []string{"arm"}},
+		{"jjjq", "Enter arms it. One reset will be used when weekly quota hits 0% or 20 min before it expires, whichever comes first.", []string{"arm", "--before-expiry"}},
+		{"jjjq", "Not armed, so no reset will be used automatically.", []string{"status"}},
 	} {
 		out, err := f.pick(tc.keys, tc.args...)
-		if err != nil || !strings.Contains(out, tc.want) || tc.reject != "" && strings.Contains(out, tc.reject) {
+		if err != nil || !strings.Contains(strings.Join(strings.Fields(out), " "), tc.want) {
 			t.Errorf("%q %v: %q %v", tc.keys, tc.args, out, err)
+		}
+	}
+}
+
+func TestArmPreview(t *testing.T) {
+	old := time.Local
+	time.Local = time.FixedZone("CET", 3600)
+	defer func() { time.Local = old }()
+	expires := time.Date(2026, 12, 25, 8, 59, 0, 0, time.Local)
+	at, none, one, zero, some := expires.UnixMilli(), 0, 1, 0.0, 70.0
+	const lead, plan = model.DefaultExpiryLeadMs, "One reset will be used when weekly quota hits 0% or soon after Fri Dec 25 08:39 CET, whichever comes first. It expires Fri Dec 25 08:59 CET."
+	claude := model.ResetChoice{Provider: "cliproxy", Status: "off", WeeklyRemaining: &some, Resets: &one, ResetExpiresAt: &at, ArmLeadMs: lead}
+	with := func(edit func(*model.ResetChoice)) model.ResetChoice {
+		row := claude
+		edit(&row)
+		return row
+	}
+	for _, tc := range []struct {
+		row  model.ResetChoice
+		left time.Duration
+		want string
+	}{
+		{claude, time.Hour, "Enter arms it. " + plan},
+		{claude, 20 * time.Minute, "Enter uses one reset right away, because it is about to expire."},
+		{with(func(r *model.ResetChoice) { r.WeeklyRemaining = &zero }), time.Hour, "Enter uses one reset right away, because this quota is at 0%."},
+		{with(func(r *model.ResetChoice) { r.WeeklyRemaining, r.Provider = &zero, "claude-code" }), time.Hour, "Enter arms it. " + plan},
+		{with(func(r *model.ResetChoice) { r.WeeklyRemaining, r.Resets, r.ResetExpiresAt = &zero, &none, nil }), time.Hour, "Enter arms it. No usable reset yet. The next one will be used when weekly quota hits 0% or 20 min before it expires, whichever comes first."},
+		{with(func(r *model.ResetChoice) { r.ArmLeadMs = 0 }), time.Hour, "Enter arms it. One reset will be used only when weekly quota hits 0%. Otherwise it expires unused Fri Dec 25 08:59 CET. Add --before-expiry to prevent that."},
+		{with(func(r *model.ResetChoice) { r.Status, r.ZeroOnly = "armed", true }), time.Hour, "Armed for 0% only. Enter adds expiry. " + plan},
+		{with(func(r *model.ResetChoice) { r.Status, r.Message = "armed", "Saved plan." }), time.Hour, "Already armed. Saved plan."},
+		{with(func(r *model.ResetChoice) { r.Status, r.Message = "unknown", "Check it." }), time.Hour, "Check it."},
+	} {
+		if got := armPreview(tc.row, expires.Add(-tc.left)); got != tc.want {
+			t.Errorf("%+v\n got %s\nwant %s", tc.row, got, tc.want)
+		}
+	}
+}
+
+// The plan is the point of the picker, so it wraps instead of being cut off.
+func TestResetPickerWrapsThePlan(t *testing.T) {
+	const plan = "One reset will be used when weekly quota hits 0% or soon after Fri Dec 25 08:39 CET, whichever comes first. It expires Fri Dec 25 08:59 CET."
+	rows := []model.ResetChoice{{Label: "Claude CJ", Status: "armed", ZeroOnly: true, Message: plan}}
+	for _, width := range []int{40, 65, 66, 80, 200} {
+		screen := renderResetPicker(rows, "status", 0, width, 24, false)
+		if !strings.Contains(strings.Join(strings.Fields(screen), " "), plan) || width >= 66 && !strings.Contains(screen, "armed, 0% only") {
+			t.Errorf("width %d: %s", width, screen)
 		}
 	}
 }

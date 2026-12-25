@@ -21,7 +21,7 @@ type proxyReset struct {
 	State  model.ResetOnceState `json:"state"`
 }
 
-// Keyed by the exact auth_index, never a normalized quota ID or display name.
+// Keyed by ResetTarget.Key, never a normalized quota ID or display name.
 // The file is separate from cached quota so a local refresh cannot revive a claim.
 type proxyResets map[string]*proxyReset
 
@@ -48,7 +48,7 @@ func (a *App) readProxyResets() (proxyResets, error) {
 		return nil, errors.New("invalid CLIProxy reset-once file")
 	}
 	for index, r := range states {
-		if r == nil || index == "" || r.Target.AuthIndex != index ||
+		if r == nil || index == "" || r.Target.Key() != index || r.Target.Limit != r.State.Limit ||
 			(r.Target.Kind != "codex" && r.Target.Kind != "claude") ||
 			r.Target.AccountID == "" || r.Target.AccountID != r.State.AccountID ||
 			validateResetOnce(r.State) != nil {
@@ -85,7 +85,7 @@ func (a *App) cliProxyResetSummaries() []model.CLIProxyResetSummary {
 	}
 	var out []model.CLIProxyResetSummary
 	for _, r := range states {
-		out = append(out, model.CLIProxyResetSummary{ResetTiming: r.State.ResetTiming, Label: r.Target.Label(), Status: r.State.Status, Message: r.State.Message})
+		out = append(out, model.CLIProxyResetSummary{ResetTiming: r.State.ResetTiming, Label: r.Target.Label(), Status: r.State.Status, Message: r.State.Explain(a.resetNow())})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Label < out[j].Label })
 	return out
@@ -151,11 +151,11 @@ func (a *App) armProxyReset(ctx context.Context, p *cliproxy.Provider, states pr
 	if err != nil {
 		return model.ResetOnceState{}, err
 	}
-	if binding != "" && (b.Target.AuthIndex != selector || b.Binding() != binding) {
+	if binding != "" && (b.Target.Key() != selector || b.Binding() != binding) {
 		return model.ResetOnceState{}, errors.New("CLIProxy account changed while selecting, reopen the picker")
 	}
 	t := b.Target
-	r := states[t.AuthIndex]
+	r := states[t.Key()]
 	if prior != nil && prior != r {
 		return prior.State, errors.New("CLIProxy account name changed, use the credential auth_index")
 	}
@@ -163,7 +163,7 @@ func (a *App) armProxyReset(ctx context.Context, p *cliproxy.Provider, states pr
 		if other.State.Status != "armed" && other.State.Status != "unknown" {
 			continue
 		}
-		sameAccount := other.Target.AccountID == t.AccountID && other.Target.Kind == t.Kind
+		sameAccount := other.Target.AccountID == t.AccountID && other.Target.Kind == t.Kind && other.Target.Limit == t.Limit
 		if other != r && !sameAccount {
 			continue
 		}
@@ -185,8 +185,9 @@ func (a *App) armProxyReset(ctx context.Context, p *cliproxy.Provider, states pr
 	if err != nil {
 		return r.State, err
 	}
+	armed.Limit = t.Limit
 	r.Target, r.State = t, armed
-	states[t.AuthIndex] = r
+	states[t.Key()] = r
 	if err := a.saveProxyResets(states); err != nil {
 		return model.ResetOnceState{}, err
 	}
@@ -204,7 +205,7 @@ func (a *App) refreshCLIProxyResets(ctx context.Context, p *cliproxy.Provider, i
 		if r.State.Status != "armed" || !r.Target.NeedsCheck(items, r.State.ResetTiming, a.resetNow()) {
 			continue
 		}
-		if err := a.refreshProxyReset(ctx, p, r.Target.AuthIndex); err != nil {
+		if err := a.refreshProxyReset(ctx, p, r.Target.Key()); err != nil {
 			a.Logger.Warn("CLIProxy reset-once check stopped", "error", err)
 		}
 	}
@@ -253,7 +254,7 @@ func (a *App) checkProxyReset(ctx context.Context, p *cliproxy.Provider, b *clip
 			return resetCheck{weekly: weekly}, err
 		}
 		if b.Target.Kind == "claude" {
-			return resetCheck{weekly, earliestClaudeResetCredit(grants, weekly, a.resetNow())}, nil
+			return resetCheck{weekly, earliestClaudeResetCredit(grants, b.Target.Limit, weekly, a.resetNow())}, nil
 		}
 		credits, err := b.CodexCredits(ctx)
 		return resetCheck{weekly, earliestResetCredit(credits, weekly, a.resetNow())}, err
@@ -276,7 +277,7 @@ func (a *App) checkProxyReset(ctx context.Context, p *cliproxy.Provider, b *clip
 	}
 	a.Store.RequestRefresh(cliproxy.ProviderID)
 	s.Status = "consumed"
-	s.Message = "One reset consumed. Reset-once disarmed."
+	s.Message = ""
 	s.UpdatedAt = a.resetNow().UnixMilli()
 	return a.saveProxyResets(states)
 }

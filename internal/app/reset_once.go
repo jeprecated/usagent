@@ -152,6 +152,7 @@ func (a *App) ChatGPTResetOnceStatus() model.ChatGPTResetOnce {
 	if err != nil {
 		return model.ChatGPTResetOnce{Version: 1, Status: "blocked", Message: "Cannot read valid reset-once state; no automatic redemption: " + err.Error()}
 	}
+	s.Message = s.Explain(a.resetNow())
 	return s
 }
 
@@ -335,7 +336,7 @@ func (a *App) reconcileUnknownResetOnce(ctx context.Context, p *chatgpt.Provider
 	}
 	s.Status = "consumed"
 	s.UpdatedAt = a.resetNow().UnixMilli()
-	s.Message = "One reset consumed; confirmed by missing claimed credit and weekly recovery. Reset-once is disarmed."
+	s.Message = ""
 	if err := a.saveResetOnce(s); err != nil {
 		a.Logger.Error("reset-once reconcile not durable; leaving unknown", "error", err)
 		return
@@ -385,7 +386,7 @@ func (a *App) redeemResetCredit(ctx context.Context, p *chatgpt.Provider, s mode
 	if err != nil {
 		return res, fmt.Errorf("redemption outcome unknown; do not retry: %w", err)
 	}
-	s.Status, s.Message = "consumed", "One reset consumed; reset-once is disarmed."
+	s.Status, s.Message = "consumed", ""
 	s.UpdatedAt = a.resetNow().UnixMilli()
 	if err := a.saveResetOnce(s); err != nil {
 		return res, fmt.Errorf("credit consumed but completion not durable; do not retry: %w", err)

@@ -1,8 +1,8 @@
 package app
 
 import (
+	"cmp"
 	"errors"
-	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -12,50 +12,35 @@ import (
 	"github.com/jeprecated/usagent/internal/providers/claude"
 )
 
+// armResetOnce leaves an existing arm alone, except that an explicit lead adds
+// expiry to one that only covers zero remaining.
 func armResetOnce(s model.ResetOnceState, account string, now time.Time, leadMs int64) (model.ResetOnceState, error) {
 	if leadMs < 0 || leadMs > model.MaxExpiryLeadMs {
 		return s, errors.New("invalid expiry lead")
 	}
-	if s.Status == "armed" {
-		if s.ExpiryLeadMs != leadMs {
-			return s, errors.New("already armed with a different trigger or lead, cancel before changing it")
+	if s.Status == "armed" && (leadMs == 0 || s.ExpiryLeadMs > 0) {
+		if leadMs > 0 && s.ExpiryLeadMs != leadMs {
+			return s, errors.New("already armed with a different lead, cancel before changing it")
 		}
 		return s, nil
 	}
 	s = model.ResetOnceState{Version: 1, Status: "armed", AccountID: account, ArmedAt: now.UnixMilli(), UpdatedAt: now.UnixMilli()}
 	s.ExpiryLeadMs = leadMs
-	s.Message = "Use one reset at zero remaining weekly quota."
-	if leadMs > 0 {
-		s.Message = expiryMessage(leadMs) + " Waiting for a live credit check."
-	}
 	return s, nil
 }
 
-// armClaudeReset always covers expiry. A Claude reset refills the week without
-// moving its refill date, so using one is never worse than letting it expire.
-// Arming without a lead keeps an earlier one and upgrades a zero-only arm.
+// armClaudeReset covers expiry without being asked. A Claude reset refills the
+// quota without moving its refill date, so using one is never worse than
+// letting it expire.
 func armClaudeReset(s model.ResetOnceState, account string, now time.Time, leadMs int64) (model.ResetOnceState, error) {
-	if s.Status == "armed" && s.ExpiryLeadMs == 0 {
-		s.Status = "off"
-	}
-	if leadMs == 0 {
+	if leadMs == 0 && (s.Status != "armed" || s.ExpiryLeadMs == 0) {
 		leadMs = model.DefaultExpiryLeadMs
-		if s.Status == "armed" {
-			leadMs = s.ExpiryLeadMs
-		}
 	}
 	return armResetOnce(s, account, now, leadMs)
 }
 
-func expiryMessage(leadMs int64) string {
-	lead := time.Duration(leadMs) * time.Millisecond
-	label := lead.String()
-	if lead%time.Minute == 0 {
-		label = fmt.Sprintf("%d min", lead/time.Minute)
-	}
-	return fmt.Sprintf("Use one reset at zero remaining weekly quota or %s before credit expiry, whichever comes first.", label)
-}
-
+// A resetCredit without an id is not usable yet, because the provider allows it
+// only at zero remaining. Its expiry is kept for status.
 type resetCredit struct {
 	id      string
 	expires time.Time
@@ -73,33 +58,45 @@ func (c *resetCredit) consider(id, expiry string, now time.Time) {
 
 // Filter for the current quota before sorting. An earlier limit-only grant
 // must neither authorize early spending nor hide a later usable grant.
-func earliestClaudeResetCredit(credits model.ClaudeResetCreditsResponse, weekly providers.WeeklyQuota, now time.Time) resetCredit {
-	var selected resetCredit
+func earliestClaudeResetCredit(credits model.ClaudeResetCreditsResponse, limit string, weekly providers.WeeklyQuota, now time.Time) resetCredit {
+	var selected, atZero resetCredit
 	if credits.AvailableCount <= 0 {
 		return selected
 	}
+	kind := cmp.Or(limit, claude.ResetKindWeekly)
 	for _, c := range credits.Credits {
-		if c.Status != "available" || c.Kind != claude.ResetKindWeekly || (len(c.Clears) > 0 && !slices.Contains(c.Clears, "seven_day")) {
+		if c.Status != "available" || c.Kind != kind || (limit == "" && len(c.Clears) > 0 && !slices.Contains(c.Clears, "seven_day")) {
 			continue
 		}
 		if weekly != providers.WeeklyExhausted && c.UseRequiresLimit {
+			atZero.consider(c.ID, c.ExpiresAt, now)
 			continue
 		}
 		selected.consider(c.ID, c.ExpiresAt, now)
+	}
+	if selected.id == "" {
+		selected.expires = atZero.expires
 	}
 	return selected
 }
 
 func earliestResetCredit(credits model.ChatGPTResetCreditsResponse, weekly providers.WeeklyQuota, now time.Time) resetCredit {
-	var selected resetCredit
+	var selected, atZero resetCredit
 	if credits.AvailableCount <= 0 {
 		return selected
 	}
 	for _, c := range credits.Credits {
-		if c.Status != "available" || (c.UsableNow != nil && !*c.UsableNow) || (c.UseRequiresLimit && weekly != providers.WeeklyExhausted) {
+		if c.Status != "available" || (c.UsableNow != nil && !*c.UsableNow) {
+			continue
+		}
+		if weekly != providers.WeeklyExhausted && c.UseRequiresLimit {
+			atZero.consider(c.ID, c.ExpiresAt, now)
 			continue
 		}
 		selected.consider(c.ID, c.ExpiresAt, now)
+	}
+	if selected.id == "" {
+		selected.expires = atZero.expires
 	}
 	return selected
 }
@@ -144,26 +141,19 @@ func (a *App) checkResetTrigger(s *model.ResetOnceState, probe func() (resetChec
 	}
 
 	prior := *s
-	if s.ExpiryLeadMs > 0 {
-		s.CreditExpiresAt, s.ExpiryTriggerAt = 0, 0
-		s.Message = expiryMessage(s.ExpiryLeadMs)
-		if current.credit.id != "" {
-			s.CreditExpiresAt = current.credit.expires.UnixMilli()
-			if current.weekly == providers.WeeklyRemaining {
-				s.ExpiryTriggerAt = s.CreditExpiresAt - s.ExpiryLeadMs
-			}
-		} else {
-			s.Message += " No eligible early reset with a known expiry."
+	s.CreditExpiresAt, s.ExpiryTriggerAt, s.NoCredit = 0, 0, false
+	if !current.credit.expires.IsZero() {
+		s.CreditExpiresAt = current.credit.expires.UnixMilli()
+		if current.credit.id != "" && s.ExpiryLeadMs > 0 {
+			s.ExpiryTriggerAt = s.CreditExpiresAt - s.ExpiryLeadMs
 		}
+	} else if s.ExpiryLeadMs > 0 || current.weekly == providers.WeeklyExhausted {
+		// Stay armed for the next credit. Other checks do not list credits.
+		s.NoCredit = true
 	}
 	if trigger != "" {
 		s.TriggeredBy = trigger
-		s.CreditExpiresAt = current.credit.expires.UnixMilli()
 		return current.credit, nil
-	}
-	if current.weekly == providers.WeeklyExhausted && current.credit.id == "" {
-		s.Status = "failed"
-		s.Message = "No eligible unexpired weekly reset. Reset-once disarmed."
 	}
 	if *s != prior {
 		s.UpdatedAt = a.resetNow().UnixMilli()

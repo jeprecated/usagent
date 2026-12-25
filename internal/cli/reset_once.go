@@ -137,7 +137,7 @@ func runResetOnce(ctx context.Context, args []string, stdin io.Reader, interacti
 		}
 		if beforeExpiry {
 			for i := range choices {
-				choices[i].ExpiryLeadMs = lead.Milliseconds()
+				choices[i].ArmLeadMs = lead.Milliseconds()
 			}
 		}
 		choice, ok, err := pickResetAccount(ctx, stdin, stdout, action, choices)
@@ -205,7 +205,7 @@ func runResetOnce(ctx context.Context, args []string, stdin io.Reader, interacti
 		enc.SetIndent("", "  ")
 		return enc.Encode(state)
 	}
-	_, err = fmt.Fprintln(stdout, formatResetOnceLabel(label, state))
+	_, err = fmt.Fprintln(stdout, formatResetOnce(label, "\n", state))
 	return err
 }
 
@@ -297,23 +297,10 @@ func resetOnceRoute(provider string) (path, confirm, label string, err error) {
 	}
 }
 
-func formatResetOnce(s model.ChatGPTResetOnce) string {
-	return formatResetOnceLabel("ChatGPT", s)
-}
-
-func formatResetOnceLabel(label string, s model.ResetOnceState) string {
+func formatResetOnce(label, separator string, s model.ResetOnceState) string {
 	line := label + " reset-once: " + s.Status
 	if s.Message != "" {
-		line += " — " + strings.Join(strings.Fields(s.Message), " ")
-	}
-	if s.ExpiryTriggerAt > 0 && s.Status == "armed" {
-		line += " Check from " + time.UnixMilli(s.ExpiryTriggerAt).Format(time.RFC3339) + ", credit expires " + time.UnixMilli(s.CreditExpiresAt).Format(time.RFC3339) + "."
-	}
-	switch s.TriggeredBy {
-	case "weekly-zero":
-		line += " Triggered by zero remaining weekly quota."
-	case "credit-expiry":
-		line += " Triggered by credit expiry."
+		line += separator + strings.Join(strings.Fields(s.Message), " ")
 	}
 	return line
 }

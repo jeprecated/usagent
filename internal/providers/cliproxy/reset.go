@@ -25,42 +25,79 @@ type ResetTarget struct {
 	Kind      string `json:"kind"`
 	Name      string `json:"name"`
 	AccountID string `json:"accountId"`
+	// Limit is model.LimitFable for a Claude account's Fable resets, which are
+	// armed separately from its weekly ones.
+	Limit string `json:"limit,omitempty"`
+}
+
+// resetTargets lists what can be armed on an account.
+func (a account) resetTargets() []ResetTarget {
+	weekly := ResetTarget{AuthIndex: a.AuthIndex, Kind: a.kind, Name: a.name}
+	if a.kind != "claude" {
+		return []ResetTarget{weekly}
+	}
+	fable := weekly
+	fable.Limit = model.LimitFable
+	return []ResetTarget{weekly, fable}
+}
+
+// Key identifies one authorization and is its exact account selector.
+func (t ResetTarget) Key() string {
+	if t.Limit == "" {
+		return t.AuthIndex
+	}
+	return t.AuthIndex + ":" + t.Limit
+}
+
+func (t ResetTarget) title() string {
+	if t.Limit == model.LimitFable {
+		return strings.TrimSpace(t.Name + " Fable")
+	}
+	return t.Name
 }
 
 func (t ResetTarget) Matches(selector string) bool {
-	return selector == t.AuthIndex || strings.EqualFold(selector, t.Name) || strings.EqualFold(selector, t.Label())
+	return selector == t.Key() || strings.EqualFold(selector, t.title()) || strings.EqualFold(selector, t.Label())
 }
 
 func (t ResetTarget) Label() string {
-	return strings.TrimSpace(kinds[t.Kind] + " " + t.Name)
+	return strings.TrimSpace(kinds[t.Kind] + " " + t.title())
+}
+
+// rows names the quota window and the item suffix of the resets that refill it.
+func (t ResetTarget) rows() (window, resets string) {
+	if t.Limit == model.LimitFable {
+		return "fableWeekly", "fable-reset-credits"
+	}
+	return "weekly", "rate-limit-reset-credits"
 }
 
 // A normalized row can trigger a live check, never authorize spending.
 func (t ResetTarget) NeedsCheck(items []model.QuotaItem, timing model.ResetTiming, now time.Time) bool {
 	prefix := "cliproxy-" + t.Kind + "-" + stableID(t.AuthIndex) + "-"
-	var weekly, settled bool
+	window, resets := t.rows()
+	var seen, empty, listed, credit, settled bool
 	for _, item := range items {
 		if item.State != "fresh" || !strings.HasPrefix(item.ID, prefix) {
 			continue
 		}
-		if item.Window.ID == "weekly" {
-			if item.Remaining <= 0 {
-				return true
-			}
-			weekly = true
+		if item.Window.ID == window {
+			seen = true
+			empty = empty || item.Remaining <= 0
 		}
-		if item.ID == prefix+"rate-limit-reset-credits" {
-			if item.ExpiresAt != nil {
-				settled = *item.ExpiresAt == timing.CreditExpiresAt && now.UnixMilli() < timing.ExpiryTriggerAt
-			} else {
-				settled = item.Remaining <= 0 && timing.CreditExpiresAt == 0
-			}
+		listed = listed || item.Window.ID == "resetCredits"
+		if item.ID == prefix+resets {
+			credit = item.Remaining > 0
+			settled = item.ExpiresAt != nil && *item.ExpiresAt == timing.CreditExpiresAt && now.UnixMilli() < timing.ExpiryTriggerAt
 		}
 	}
 	// Avoid repeating account and credit requests when the ordinary poll already
-	// agrees with a distant deadline, or that no credit is left to expire.
-	// Recheck changes and missing hints.
-	return weekly && timing.ExpiryLeadMs > 0 && !settled
+	// agrees with the last live check: still nothing to use, or a distant
+	// deadline. Recheck changes and missing hints.
+	if !seen || timing.NoCredit && listed && !credit {
+		return false
+	}
+	return empty || timing.NoCredit || timing.ExpiryLeadMs > 0 && !settled
 }
 
 // A user may leave the menu open while credentials change. Compare this
@@ -94,20 +131,28 @@ func (p *Provider) ResetChoices(ctx context.Context, items []model.QuotaItem) ([
 		if a.kind != "claude" && (a.kind != "codex" || !accountIDPattern.MatchString(strings.TrimSpace(a.IDToken.ChatGPTAccountID))) {
 			continue
 		}
-		c := model.ResetChoice{Provider: ProviderID, Label: a.itemLabel(""), Account: a.AuthIndex, Binding: a.resetBinding(), Status: "off"}
-		for _, suffix := range []string{"primary", "secondary", "oauth-weekly-all"} {
-			if item := fresh[a.itemID(suffix)]; item.Window.ID == "weekly" {
-				c.WeeklyRemaining = &item.Remaining
+		for _, t := range a.resetTargets() {
+			c := model.ResetChoice{Provider: ProviderID, Label: t.Label(), Account: t.Key(), Binding: a.resetBinding(), Limit: t.Limit}
+			if a.kind == "claude" {
+				c.ArmLeadMs = model.DefaultExpiryLeadMs
 			}
+			window, resets := t.rows()
+			for _, suffix := range []string{"primary", "secondary", "oauth-weekly-all", "oauth-fable-weekly"} {
+				if item := fresh[a.itemID(suffix)]; item.Window.ID == window {
+					c.WeeklyRemaining = &item.Remaining
+				}
+			}
+			item, ok := fresh[a.itemID(resets)]
+			if !ok && t.Limit != "" {
+				// Fable resets have no row at zero. The weekly row shows they were read.
+				_, ok = fresh[a.itemID("rate-limit-reset-credits")]
+			}
+			if ok {
+				n := int(item.Remaining)
+				c.Resets, c.ResetExpiresAt = &n, item.ExpiresAt
+			}
+			choices = append(choices, c)
 		}
-		if item, ok := fresh[a.itemID("rate-limit-reset-credits")]; ok {
-			n := int(item.Remaining)
-			c.Resets, c.ResetExpiresAt = &n, item.ExpiresAt
-		}
-		if a.kind == "claude" {
-			c.ExpiryLeadMs = model.DefaultExpiryLeadMs
-		}
-		choices = append(choices, c)
 	}
 	return choices, nil
 }
@@ -133,18 +178,19 @@ func (p *Provider) BindResetAccount(ctx context.Context, selector string, expect
 	}
 	var bound *ResetAccount
 	for _, a := range accounts {
-		target := ResetTarget{AuthIndex: a.AuthIndex, Kind: a.kind, Name: a.name}
-		if expected != nil {
-			if a.AuthIndex != expected.AuthIndex {
+		for _, target := range a.resetTargets() {
+			if expected != nil {
+				if target.Key() != expected.Key() {
+					continue
+				}
+			} else if selector == "" || !target.Matches(selector) {
 				continue
 			}
-		} else if selector == "" || !target.Matches(selector) {
-			continue
+			if bound != nil {
+				return nil, errors.New("ambiguous CLIProxy account, specify its auth_index")
+			}
+			bound = &ResetAccount{Target: target, provider: p, key: key, acct: a}
 		}
-		if bound != nil {
-			return nil, errors.New("ambiguous CLIProxy account, specify its auth_index")
-		}
-		bound = &ResetAccount{Target: target, provider: p, key: key, acct: a}
 	}
 	if bound == nil {
 		if expected != nil {
@@ -188,7 +234,7 @@ func (b *ResetAccount) Check(ctx context.Context) (providers.WeeklyQuota, model.
 		return providers.WeeklyUnknown, model.ClaudeResetCreditsResponse{}, err
 	}
 	if b.Target.Kind == "claude" {
-		return claude.ResetUsageJSON(body, time.Now())
+		return claude.ResetUsageJSON(body, b.Target.Limit, time.Now())
 	}
 	weekly, err := chatgpt.WeeklyQuotaJSON(body)
 	return weekly, model.ClaudeResetCreditsResponse{}, err

@@ -543,13 +543,13 @@ func formatNumber(v float64) string {
 func resetOnceLines(usage model.Usage) []string {
 	var lines []string
 	if usage.ChatGPTResetOnce != nil {
-		lines = append(lines, formatResetOnce(*usage.ChatGPTResetOnce))
+		lines = append(lines, formatResetOnce("ChatGPT", " — ", *usage.ChatGPTResetOnce))
 	}
 	if usage.ClaudeResetOnce != nil {
-		lines = append(lines, formatResetOnceLabel("Claude", *usage.ClaudeResetOnce))
+		lines = append(lines, formatResetOnce("Claude", " — ", *usage.ClaudeResetOnce))
 	}
 	for _, r := range usage.CLIProxyResetOnce {
-		lines = append(lines, formatResetOnceLabel(strings.TrimSpace("CLIProxy "+r.Label), model.ResetOnceState{ResetTiming: r.ResetTiming, Status: r.Status, Message: r.Message}))
+		lines = append(lines, formatResetOnce(strings.TrimSpace("CLIProxy "+r.Label), " — ", model.ResetOnceState{ResetTiming: r.ResetTiming, Status: r.Status, Message: r.Message}))
 	}
 	return lines
 }

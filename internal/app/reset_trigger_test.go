@@ -47,8 +47,11 @@ func TestResetExpiryDeadlineAndRestart(t *testing.T) {
 	if s.Status != "armed" || s.CreditID != "" || s.ExpiryTriggerAt != due.UnixMilli() || s.CreditExpiresAt != due.UnixMilli()+testLeadMs || f.posts.Load() != 0 {
 		t.Fatalf("premature spend or wrong deadline: %+v", s)
 	}
-	if _, err := f.app.ArmChatGPTResetOnce(f.now, 0); err == nil || f.state() != s {
+	if _, err := f.app.ArmChatGPTResetOnce(f.now, 0); err != nil || f.state() != s {
 		t.Fatal("repeated arm changed the trigger")
+	}
+	if _, err := f.app.ArmChatGPTResetOnce(f.now, 2*testLeadMs); err == nil || f.state() != s {
+		t.Fatal("changed the lead without a cancel")
 	}
 	f.restart(true)
 	f.app.resetNow = func() time.Time { return due }
@@ -263,7 +266,7 @@ func TestClaudeResetExpiry(t *testing.T) {
 	}
 	requiresLimit.Store(true)
 	a.RefreshOne(context.Background(), a.claudeProvider(), now)
-	if s := a.ClaudeResetOnceStatus(); s.Status != "armed" || s.ExpiryTriggerAt != 0 || posts.Load() != 0 || reads.Load() != 1 {
+	if s := a.ClaudeResetOnceStatus(); s.Status != "armed" || s.ExpiryTriggerAt != 0 || s.CreditExpiresAt == 0 || s.NoCredit || posts.Load() != 0 || reads.Load() != 1 {
 		t.Fatalf("early trigger for an exhaustion-only grant: %+v", s)
 	}
 	requiresLimit.Store(false)
@@ -278,8 +281,8 @@ func TestResetExpiryDoesNotBroadenLegacyArm(t *testing.T) {
 	f.arm()
 	f.app.resetNow = func() time.Time { return time.Date(2098, 12, 31, 23, 55, 0, 0, time.UTC) }
 	f.usage.Store(weeklyUsage(99.9))
-	if _, err := f.app.ArmChatGPTResetOnce(f.now, testLeadMs); err == nil {
-		t.Fatal("silently upgraded a zero-only authorization")
+	if _, err := f.app.ArmChatGPTResetOnce(f.now, 0); err != nil {
+		t.Fatal(err)
 	}
 	f.refresh()
 	if f.posts.Load() != 0 || f.lists.Load() != 0 || f.state().ExpiryLeadMs != 0 {
@@ -287,6 +290,9 @@ func TestResetExpiryDoesNotBroadenLegacyArm(t *testing.T) {
 	}
 	if got := (resetCheck{weekly: providers.WeeklyRemaining, credit: resetCredit{id: "soon", expires: f.now.Add(time.Second)}}).trigger(0, f.now); got != "" {
 		t.Fatalf("legacy trigger %q", got)
+	}
+	if s, err := f.app.ArmChatGPTResetOnce(f.now, testLeadMs); err != nil || s.ExpiryLeadMs != testLeadMs {
+		t.Fatalf("an explicit lead did not add expiry: %+v %v", s, err)
 	}
 }
 

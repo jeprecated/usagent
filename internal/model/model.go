@@ -81,6 +81,9 @@ type QuotaItem struct {
 const (
 	DefaultExpiryLeadMs = int64(20 * time.Minute / time.Millisecond)
 	MaxExpiryLeadMs     = int64(24 * time.Hour / time.Millisecond)
+
+	// LimitFable marks resets that refill only Fable's share of the week.
+	LimitFable = "fable"
 )
 
 type ResetOnceRequest struct {
@@ -92,10 +95,13 @@ type ResetOnceRequest struct {
 // ResetTiming contains no account or credit identifiers, so it can also
 // be shown in the public CLIProxy summary.
 type ResetTiming struct {
+	// Limit is LimitFable for Fable resets, empty for account-wide weekly ones.
+	Limit string `json:"limit,omitempty"`
 	// An absent lead preserves the original zero-remaining-only authorization.
 	ExpiryLeadMs    int64  `json:"expiryLeadMs,omitempty"`
 	CreditExpiresAt int64  `json:"creditExpiresAt,omitempty"`
 	ExpiryTriggerAt int64  `json:"expiryTriggerAt,omitempty"`
+	NoCredit        bool   `json:"noCredit,omitempty"` // the last live check found nothing usable
 	TriggeredBy     string `json:"triggeredBy,omitempty"`
 }
 
@@ -126,10 +132,13 @@ type ResetChoice struct {
 	Account         string   `json:"account,omitempty"`
 	Binding         string   `json:"binding,omitempty"`
 	Status          string   `json:"status"`
+	Message         string   `json:"message,omitempty"`
+	Limit           string   `json:"limit,omitempty"`
 	WeeklyRemaining *float64 `json:"weeklyRemaining,omitempty"`
 	Resets          *int     `json:"resets,omitempty"`
 	ResetExpiresAt  *int64   `json:"resetExpiresAt,omitempty"`
-	ExpiryLeadMs    int64    `json:"expiryLeadMs,omitempty"` // lead of a plain arm, absent for zero remaining only
+	ArmLeadMs       int64    `json:"armLeadMs,omitempty"` // expiry lead of a plain arm, absent for zero remaining only
+	ZeroOnly        bool     `json:"zeroOnly,omitempty"`  // armed without an expiry lead
 	SavedOnly       bool     `json:"savedOnly,omitempty"`
 }
 

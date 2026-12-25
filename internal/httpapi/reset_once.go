@@ -182,5 +182,6 @@ func writeResetResult(w http.ResponseWriter, state model.ResetOnceState, err err
 		writeError(w, status, err.Error())
 		return
 	}
+	state.Message = state.Explain(time.Now())
 	writeJSON(w, http.StatusOK, state)
 }

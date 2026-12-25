@@ -203,7 +203,7 @@ usagent reset-once cancel
 
 Use `usagent reset-once arm --provider chatgpt --before-expiry` to add [a credit expiry trigger](../README.md#spend-before-a-reset-credit-expires). The default lead is 20 minutes. Set a custom lead with `--expiry-lead 30m` or supply `expiryLeadMs` in the confirmed loopback arm body. The daemon checks the credit listing's `expires_at` on refresh. With quota remaining it considers only available credits that permit early use. CLIProxy Codex uses the same selection rules.
 
-Repeated `arm` commands do not stack credits. Authorization is stored next to the snapshot as `snapshot.json.reset-once.json` and survives daemon restarts. After a successful spend, or at zero remaining quota with no eligible credit, the toggle disarms.
+Repeated `arm` commands do not stack credits. Authorization is stored next to the snapshot as `snapshot.json.reset-once.json` and survives daemon restarts. After a successful spend the toggle disarms. With no eligible credit it waits for the next one.
 
 Selection rule: the available, unexpired credit with the earliest `expiresAt`. Credits with missing or invalid expiry are skipped. The selected credit ID and a request ID are persisted **before** the consume POST. An ambiguous outcome (`unknown`) is never retried automatically; verify the account, then `usagent reset-once cancel --acknowledge-unknown` if you have reconciled it. That acknowledgement does not refund a credit or authorize another spend.
 

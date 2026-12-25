@@ -267,21 +267,22 @@ func (p *Provider) FetchResetUsage(ctx context.Context, now time.Time) (provider
 	if err != nil {
 		return result, providers.WeeklyUnknown, model.ClaudeResetCreditsResponse{}, err
 	}
-	weekly, credits, err := resetUsage(payload, now)
+	weekly, credits, err := resetUsage(payload, "", now)
 	return result, weekly, credits, err
 }
 
-func ResetUsageJSON(body []byte, now time.Time) (providers.WeeklyQuota, model.ClaudeResetCreditsResponse, error) {
+// ResetUsageJSON reads the banked resets and the quota that limit names.
+func ResetUsageJSON(body []byte, limitName string, now time.Time) (providers.WeeklyQuota, model.ClaudeResetCreditsResponse, error) {
 	var payload usagePayload
 	if err := json.Unmarshal(body, &payload); err != nil {
 		return providers.WeeklyUnknown, model.ClaudeResetCreditsResponse{}, err
 	}
-	return resetUsage(payload, now)
+	return resetUsage(payload, limitName, now)
 }
 
-func resetUsage(payload usagePayload, now time.Time) (providers.WeeklyQuota, model.ClaudeResetCreditsResponse, error) {
+func resetUsage(payload usagePayload, limitName string, now time.Time) (providers.WeeklyQuota, model.ClaudeResetCreditsResponse, error) {
 	credits, err := resetCredits(payload, now)
-	return weeklyQuota(payload, now), credits, err
+	return weeklyQuota(payload, limitName, now), credits, err
 }
 
 func resetCredits(payload usagePayload, now time.Time) (model.ClaudeResetCreditsResponse, error) {
@@ -832,7 +833,7 @@ func normalizeSeverity(v string) string {
 // of the weekly limit.
 const (
 	ResetKindWeekly = "weekly"
-	ResetKindFable  = "fable"
+	ResetKindFable  = model.LimitFable
 )
 
 // grantKind classifies a grant by the limits it clears. Anthropic's own
@@ -858,11 +859,14 @@ func resetCreditsItem(block *cedarEmber, kind string, now time.Time, refreshMs, 
 }
 
 func weeklyExhausted(payload usagePayload, now time.Time) bool {
-	return weeklyQuota(payload, now) == providers.WeeklyExhausted
+	return weeklyQuota(payload, "", now) == providers.WeeklyExhausted
 }
 
-func weeklyQuota(payload usagePayload, now time.Time) providers.WeeklyQuota {
+func weeklyQuota(payload usagePayload, limitName string, now time.Time) providers.WeeklyQuota {
 	weekly := findLimit(payload, "weekly_all", false)
+	if limitName == model.LimitFable {
+		weekly = findLimit(payload, "weekly_scoped", true)
+	}
 	if weekly == nil || (weekly.Percent == nil && weekly.Utilization == nil) || percent(*weekly) < 0 {
 		return providers.WeeklyUnknown
 	}

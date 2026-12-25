@@ -294,20 +294,21 @@ func TestResetOnceCancellationAndAccountChange(t *testing.T) {
 	})
 }
 
-func TestResetOnceNoEligibleCreditsDisarms(t *testing.T) {
+func TestResetOnceWaitsForAnEligibleCredit(t *testing.T) {
 	for _, credits := range []string{`{"available_count":0,"credits":[]}`, `{"available_count":1,"credits":[{"id":"bad","status":"available","expires_at":"invalid"}]}`, `{"available_count":1,"credits":[{"id":"expired","status":"available","expires_at":"2000-01-01T00:00:00Z"}]}`, `{"available_count":1,"credits":[{"id":"spent","status":"redeemed","expires_at":"2099-01-01T00:00:00Z"}]}`} {
 		t.Run(credits, func(t *testing.T) {
 			f := newResetFixture(t)
 			f.arm()
 			f.credits.Store(credits)
 			f.refresh()
-			if f.posts.Load() != 0 || f.state().Status != "failed" {
-				t.Fatalf("state=%+v", f.state())
-			}
 			f.restart(true)
+			if s := f.state(); f.posts.Load() != 0 || s.Status != "armed" || !s.NoCredit {
+				t.Fatalf("state=%+v", s)
+			}
+			f.credits.Store(`{"available_count":1,"credits":[{"id":"next","status":"available","expires_at":"2099-01-01T00:00:00Z"}]}`)
 			f.refresh()
-			if f.lists.Load() != 1 {
-				t.Fatal("waited for future credit")
+			if s := f.state(); f.posts.Load() != 1 || s.Status != "consumed" || s.CreditID != "next" {
+				t.Fatalf("state=%+v", s)
 			}
 		})
 	}

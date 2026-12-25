@@ -39,11 +39,14 @@ type resetProxy struct {
 	noCredits        atomic.Bool
 	uncertain        atomic.Bool
 	fableOnly        atomic.Bool
+	noFable          atomic.Bool
+	fableUsed        atomic.Int32 // percent, 0 omits the Fable limit
 	replaceOnListing atomic.Bool
 	ojChecks         atomic.Int32
 	ojPosts          atomic.Int32
 	osdPosts         atomic.Int32
 	claudePosts      atomic.Int32
+	fablePosts       atomic.Int32
 }
 
 func newResetProxy(t *testing.T) *resetProxy {
@@ -140,6 +143,9 @@ func (f *resetProxy) serve(w http.ResponseWriter, r *http.Request) {
 		body = `{"organization":{"uuid":"test-org"}}`
 	case strings.HasPrefix(call.URL, "https://api.anthropic.com/api/oauth/usage?cedar_ember="):
 		grants := `{"id":"fable","resets_left":1,"usable_now":true,"clears":["seven_day_overage_included"],"ends_at":"2099-01-01T00:00:00Z"}`
+		if f.noFable.Load() {
+			grants = ""
+		}
 		if !f.fableOnly.Load() {
 			grants += `,{"id":"weekly","resets_left":1,"usable_now":true,"clears":["seven_day"],"ends_at":"2099-12-01T00:00:00Z"}`
 		}
@@ -148,7 +154,11 @@ func (f *resetProxy) serve(w http.ResponseWriter, r *http.Request) {
 			used = 55
 			grants = strings.Replace(grants, `"ends_at":"2099-12-01T00:00:00Z"`, fmt.Sprintf(`"ends_at":%q,"use_requires_limit":%t`, expiry, f.limitOnly.Load()), 1)
 		}
-		body = fmt.Sprintf(`{"seven_day":{"utilization":%d,"resets_at":"2099-10-01T00:00:00Z"},"cedar_ember":{"eligible":true,"grants":[%s]}}`, used, grants)
+		limits := ""
+		if fable := f.fableUsed.Load(); fable > 0 {
+			limits = fmt.Sprintf(`{"kind":"weekly_scoped","utilization":%d,"resets_at":"2099-10-01T00:00:00Z","scope":{"model":{"display_name":"Fable"}}}`, fable)
+		}
+		body = fmt.Sprintf(`{"limits":[%s],"seven_day":{"utilization":%d,"resets_at":"2099-10-01T00:00:00Z"},"cedar_ember":{"eligible":true,"grants":[%s]}}`, limits, used, strings.TrimPrefix(grants, ","))
 	case call.Method == "POST":
 		var payload map[string]string
 		if json.Unmarshal([]byte(call.Data), &payload) != nil || call.Header["Content-Type"] != "application/json" {
@@ -157,10 +167,14 @@ func (f *resetProxy) serve(w http.ResponseWriter, r *http.Request) {
 		id, request := payload["credit_id"], payload["redeem_request_id"]
 		if call.Index == "idx-3" {
 			id, request = payload["grant_id"], payload["request_id"]
-			if id != "weekly" || payload["program"] != "cedar_ember" || call.Header["x-organization-uuid"] != "test-org" || call.URL != "https://api.anthropic.com/api/organizations/test-org/reset_rate_limits" {
+			want, posts := "weekly", &f.claudePosts
+			if f.fableUsed.Load() == 100 {
+				want, posts, call.Index = "fable", &f.fablePosts, "idx-3:fable"
+			}
+			if id != want || payload["program"] != "cedar_ember" || call.Header["x-organization-uuid"] != "test-org" || call.URL != "https://api.anthropic.com/api/organizations/test-org/reset_rate_limits" {
 				f.t.Errorf("bad Claude redemption %v", call)
 			}
-			f.claudePosts.Add(1)
+			posts.Add(1)
 			body = `{"result":"reset"}`
 		} else {
 			if call.URL != "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume" || id != "first" {
@@ -301,7 +315,7 @@ func TestCLIProxyAccountValidation(t *testing.T) {
 		}
 	}
 	f.noCredits.Store(true)
-	f.want("arm", "idx-1", "failed")
+	f.want("arm", "idx-1", "armed")
 	if f.ojPosts.Load() != 0 || f.osdPosts.Load() != 0 {
 		t.Fatal("spent without a unique eligible account and credit")
 	}
@@ -316,7 +330,7 @@ func TestCLIProxyAccountValidation(t *testing.T) {
 func TestCLIProxyClaudeWeeklyOnly(t *testing.T) {
 	f := newResetProxy(t)
 	f.fableOnly.Store(true)
-	f.want("arm", "Claude & Co", "failed")
+	f.want("arm", "Claude & Co", "armed")
 	if f.claudePosts.Load() != 0 {
 		t.Fatal("spent Fable grant")
 	}
@@ -362,7 +376,7 @@ func TestCLIProxyBeforeExpiry(t *testing.T) {
 			t.Fatalf("bad deadline %s %v", out, err)
 		}
 		out, err = f.run("status", "--account", tc.account)
-		if err != nil || !strings.Contains(out, "zero remaining weekly quota") || !strings.Contains(out, expires.Local().Format(time.RFC3339)) {
+		if err != nil || !strings.Contains(out, "\nOne reset will be used when weekly quota hits 0% or soon after "+expires.Add(-tc.lead).Local().Format("Mon Jan 2 15:04 MST")) {
 			t.Fatalf("bad status %s %v", out, err)
 		}
 	}
@@ -423,6 +437,74 @@ func TestCLIProxyPlainClaudeArmCoversExpiry(t *testing.T) {
 	if f.claudePosts.Load() != 1 || f.osdPosts.Load() != 0 {
 		t.Fatalf("spends: Claude %d, Codex %d", f.claudePosts.Load(), f.osdPosts.Load())
 	}
+}
+
+// At zero with nothing to use, the arm must outlive the wait for a new reset.
+func TestCLIProxyArmWaitsForTheNextReset(t *testing.T) {
+	f := newResetProxy(t)
+	f.fableOnly.Store(true)
+	f.noCredits.Store(true)
+	for _, account := range []string{"Claude & Co", "OJ"} {
+		out, err := f.run("arm", "--account", account)
+		if err != nil || !strings.Contains(out, "reset-once: armed\nNo usable reset yet. The next one will be used ") {
+			t.Fatalf("%s: %q %v", account, out, err)
+		}
+	}
+	f.server.Close()
+	f.start()
+	refreshProxy(f.daemon)
+	f.want("status", "Claude & Co", "armed")
+	f.want("status", "OJ", "armed")
+	f.fableOnly.Store(false)
+	f.noCredits.Store(false)
+	refreshProxy(f.daemon)
+	f.want("status", "Claude & Co", "consumed")
+	f.want("status", "OJ", "consumed")
+	if f.claudePosts.Load() != 1 || f.ojPosts.Load() != 1 || f.osdPosts.Load() != 0 {
+		t.Fatal("expected one spend on each armed account")
+	}
+}
+
+// Fable resets have their own arm, so neither arm can spend the other's reset.
+func TestCLIProxyFableResetsArmSeparately(t *testing.T) {
+	f := newResetProxy(t)
+	f.claudeExpiry.Store("2099-06-25T07:59:00Z") // Also leaves weekly quota.
+	f.fableUsed.Store(40)
+	f.want("arm", "Claude & Co Fable", "armed")
+	f.want("status", "Claude & Co", "off")
+	f.want("arm", "Claude & Co", "armed")
+	for account, quota := range map[string]string{"idx-3": "weekly", "Claude Claude & Co Fable": "Fable"} {
+		out, err := f.run("status", "--account", account)
+		if err != nil || !strings.Contains(out, "used when "+quota+" quota hits 0% or soon after ") {
+			t.Fatalf("%s: %q %v", account, out, err)
+		}
+	}
+	f.server.Close()
+	f.start()
+	f.fableUsed.Store(100)
+	refreshProxy(f.daemon)
+	f.want("status", "idx-3:fable", "consumed")
+	f.want("status", "idx-3", "armed")
+	if f.fablePosts.Load() != 1 || f.claudePosts.Load() != 0 {
+		t.Fatalf("spends: Fable %d, weekly %d", f.fablePosts.Load(), f.claudePosts.Load())
+	}
+
+	// The saved result keeps its row after the last Fable reset is gone.
+	f.noFable.Store(true)
+	refreshProxy(f.daemon)
+	rows, err := f.daemon.ResetChoices(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range rows {
+		if row.Account == "idx-3:fable" {
+			if row.Label != "Claude Claude & Co Fable" || row.Status != "consumed" || row.SavedOnly || row.Resets == nil || *row.Resets != 0 {
+				t.Fatalf("bad Fable row: %+v", row)
+			}
+			return
+		}
+	}
+	t.Fatal("lost the saved Fable result")
 }
 
 func TestCLIProxyBeforeExpiryImmediateAndUnknown(t *testing.T) {
