@@ -140,6 +140,96 @@ func TestResetExpiryUnknownIsNotReconciledByLapse(t *testing.T) {
 	}
 }
 
+func claudeResetApp(t *testing.T, url string) *App {
+	t.Helper()
+	cfg := config.Default()
+	dir := t.TempDir()
+	cfg.Server.StatePath = filepath.Join(dir, "snapshot")
+	cfg.Providers.ClaudeOAuth = config.ClaudeOAuthConfig{
+		Enabled: true, EndpointURL: url + "/usage", ResetConsumeEndpointURL: url + "/consume",
+		CredentialsPath: filepath.Join(dir, "credentials"), AccountPath: filepath.Join(dir, "account"),
+	}
+	for file, data := range map[string]string{"credentials": `{"claudeAiOauth":{"accessToken":"fake"}}`, "account": `{"oauthAccount":{"organizationUuid":"test-org"}}`} {
+		if err := os.WriteFile(filepath.Join(dir, file), []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a := New(cfg, nil)
+	a.EnableResetOnce()
+	return a
+}
+
+func TestClaudeArmAlwaysCoversExpiry(t *testing.T) {
+	now := time.Date(2031, 4, 5, 6, 0, 0, 0, time.UTC)
+	custom := int64(35 * time.Minute / time.Millisecond)
+	saved := func(leadMs int64) model.ResetOnceState {
+		s, err := armResetOnce(model.ResetOnceState{}, "org", now.Add(-time.Hour), leadMs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	for name, tc := range map[string]struct {
+		saved      model.ResetOnceState
+		lead, want int64
+		rearmed    bool
+	}{
+		"new arm":                        {want: testLeadMs, rearmed: true},
+		"upgrades a zero-only arm":       {saved: saved(0), want: testLeadMs, rearmed: true},
+		"explicit lead on zero-only arm": {saved: saved(0), lead: custom, want: custom, rearmed: true},
+		"keeps an earlier lead":          {saved: saved(custom), want: custom},
+	} {
+		got, err := armClaudeReset(tc.saved, "org", now, tc.lead)
+		if err != nil || got.Status != "armed" || got.ExpiryLeadMs != tc.want || (got.ArmedAt == now.UnixMilli()) != tc.rearmed {
+			t.Errorf("%s: %+v %v", name, got, err)
+		}
+	}
+	if got, err := armClaudeReset(saved(custom), "org", now, testLeadMs); err == nil {
+		t.Errorf("changed the lead without a cancel: %+v", got)
+	}
+}
+
+// Covering expiry by default must not cost plain arms their automatic
+// confirmation. Once the credit's deadline passes, its absence proves nothing.
+func TestClaudeUnknownSpendConfirmedOnlyBeforeExpiry(t *testing.T) {
+	expires := time.Date(2031, 4, 5, 9, 0, 0, 0, time.UTC)
+	for want, next := range map[string]time.Time{"consumed": expires.Add(-time.Hour), "unknown": expires} {
+		t.Run(want, func(t *testing.T) {
+			var spent atomic.Bool
+			var posts atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				used, grants := 100, `{"id":"holiday","resets_left":1,"usable_now":true,"clears":["seven_day"],"ends_at":"2031-04-05T09:00:00Z"}`
+				if spent.Load() {
+					used, grants = 3, ""
+				}
+				if r.URL.Path == "/consume" {
+					posts.Add(1)
+					spent.Store(true)
+					fmt.Fprint(w, `{}`)
+					return
+				}
+				fmt.Fprintf(w, `{"seven_day":{"utilization":%d,"resets_at":"2031-04-08T06:00:00Z"},"cedar_ember":{"eligible":true,"grants":[%s]}}`, used, grants)
+			}))
+			defer srv.Close()
+			a := claudeResetApp(t, srv.URL)
+			now := expires.Add(-2 * time.Hour)
+			a.resetNow = func() time.Time { return now }
+			if _, err := a.ArmClaudeResetOnce(now, 0); err != nil {
+				t.Fatal(err)
+			}
+			a.RefreshOne(context.Background(), a.claudeProvider(), now)
+			if s := a.ClaudeResetOnceStatus(); s.Status != "unknown" || s.TriggeredBy != "weekly-zero" {
+				t.Fatalf("expected an unconfirmed spend: %+v", s)
+			}
+			now = next
+			a.RefreshOne(context.Background(), a.claudeProvider(), now)
+			if s := a.ClaudeResetOnceStatus(); s.Status != want || posts.Load() != 1 {
+				t.Fatalf("got %+v after %d posts, want %s", s, posts.Load(), want)
+			}
+		})
+	}
+}
+
 func TestClaudeResetExpiry(t *testing.T) {
 	now := time.Date(2031, 4, 5, 6, 0, 0, 0, time.UTC)
 	var posts, reads atomic.Int32
@@ -166,23 +256,10 @@ func TestClaudeResetExpiry(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
-	cfg := config.Default()
-	dir := t.TempDir()
-	cfg.Server.StatePath = filepath.Join(dir, "snapshot")
-	cfg.Providers.ClaudeOAuth = config.ClaudeOAuthConfig{
-		Enabled: true, EndpointURL: srv.URL + "/usage", ResetConsumeEndpointURL: srv.URL + "/consume",
-		CredentialsPath: filepath.Join(dir, "credentials"), AccountPath: filepath.Join(dir, "account"),
-	}
-	for file, data := range map[string]string{"credentials": `{"claudeAiOauth":{"accessToken":"fake"}}`, "account": `{"oauthAccount":{"organizationUuid":"test-org"}}`} {
-		if err := os.WriteFile(filepath.Join(dir, file), []byte(data), 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	a := New(cfg, nil)
-	a.EnableResetOnce()
+	a := claudeResetApp(t, srv.URL)
 	a.resetNow = func() time.Time { return now }
-	if _, err := a.ArmClaudeResetOnce(now, testLeadMs); err != nil {
-		t.Fatal(err)
+	if s, err := a.ArmClaudeResetOnce(now, 0); err != nil || s.ExpiryLeadMs != testLeadMs {
+		t.Fatalf("plain arm ignores expiry: %+v %v", s, err)
 	}
 	requiresLimit.Store(true)
 	a.RefreshOne(context.Background(), a.claudeProvider(), now)

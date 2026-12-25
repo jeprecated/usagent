@@ -38,7 +38,7 @@ func (t ResetTarget) Label() string {
 // A normalized row can trigger a live check, never authorize spending.
 func (t ResetTarget) NeedsCheck(items []model.QuotaItem, timing model.ResetTiming, now time.Time) bool {
 	prefix := "cliproxy-" + t.Kind + "-" + stableID(t.AuthIndex) + "-"
-	var weekly, unchanged bool
+	var weekly, settled bool
 	for _, item := range items {
 		if item.State != "fresh" || !strings.HasPrefix(item.ID, prefix) {
 			continue
@@ -49,13 +49,18 @@ func (t ResetTarget) NeedsCheck(items []model.QuotaItem, timing model.ResetTimin
 			}
 			weekly = true
 		}
-		if item.ID == prefix+"rate-limit-reset-credits" && item.ExpiresAt != nil {
-			unchanged = *item.ExpiresAt == timing.CreditExpiresAt
+		if item.ID == prefix+"rate-limit-reset-credits" {
+			if item.ExpiresAt != nil {
+				settled = *item.ExpiresAt == timing.CreditExpiresAt && now.UnixMilli() < timing.ExpiryTriggerAt
+			} else {
+				settled = item.Remaining <= 0 && timing.CreditExpiresAt == 0
+			}
 		}
 	}
-	// Avoid repeating account and credit requests when the ordinary poll
-	// already agrees with a distant deadline. Recheck changes and missing hints.
-	return weekly && timing.ExpiryLeadMs > 0 && (!unchanged || now.UnixMilli() >= timing.ExpiryTriggerAt)
+	// Avoid repeating account and credit requests when the ordinary poll already
+	// agrees with a distant deadline, or that no credit is left to expire.
+	// Recheck changes and missing hints.
+	return weekly && timing.ExpiryLeadMs > 0 && !settled
 }
 
 // A user may leave the menu open while credentials change. Compare this
@@ -97,7 +102,10 @@ func (p *Provider) ResetChoices(ctx context.Context, items []model.QuotaItem) ([
 		}
 		if item, ok := fresh[a.itemID("rate-limit-reset-credits")]; ok {
 			n := int(item.Remaining)
-			c.Resets = &n
+			c.Resets, c.ResetExpiresAt = &n, item.ExpiresAt
+		}
+		if a.kind == "claude" {
+			c.ExpiryLeadMs = model.DefaultExpiryLeadMs
 		}
 		choices = append(choices, c)
 	}

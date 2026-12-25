@@ -144,7 +144,7 @@ func (a *App) ArmClaudeResetOnce(now time.Time, leadMs int64) (model.ClaudeReset
 	if err != nil {
 		return s, err
 	}
-	armed, err := armResetOnce(s, account, now, leadMs)
+	armed, err := armClaudeReset(s, account, now, leadMs)
 	if err != nil || armed == s {
 		return s, err
 	}
@@ -195,8 +195,9 @@ func (a *App) refreshClaudeResetOnce(ctx context.Context, p *claude.Provider, no
 		a.recordRefresh(p, result, fetchErr, now)
 		return
 	}
-	// A missing credit after its deadline can simply mean it expired.
-	if s.Status == "unknown" && s.ExpiryLeadMs == 0 {
+	// A missing credit after its deadline can simply mean it expired. Before
+	// that, weekly recovery from zero confirms the spend.
+	if s.Status == "unknown" && (s.ExpiryLeadMs == 0 || s.TriggeredBy == "weekly-zero" && now.UnixMilli() < s.CreditExpiresAt) {
 		a.reconcileUnknownClaudeResetOnce(ctx, p, s, now)
 		return
 	}

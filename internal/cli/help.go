@@ -153,11 +153,13 @@ CLIProxy accounts:
 
 --account selects one CLIProxy Codex or Claude account by display name or
 auth_index. Arming immediately checks weekly usage and spends one eligible
-reset at zero remaining weekly quota. Add --before-expiry to also spend with
-quota left if the provider permits it. The first condition wins. For example,
-  usagent reset-once arm --account NAME --before-expiry --expiry-lead 20m
+reset at zero remaining weekly quota. Claude accounts also spend one in the last
+20 minutes before it expires, even with quota left. For Codex and ChatGPT, add
+--before-expiry to do the same. The first condition wins. To set the lead,
+  usagent reset-once arm --account NAME --before-expiry --expiry-lead 35m
 The lead applies to the credit itself. Choose more than one poll interval.
-Cancel an existing arm before changing its trigger or lead.
+Arming again adds expiry to an older Claude arm that lacks it. Otherwise, cancel
+an existing arm before changing its trigger or lead.
 
 Uses the earliest-expiring eligible credit, then disarms. Repeated arm commands
 never stack credits. Authorization survives daemon restarts. Only the running
@@ -172,7 +174,7 @@ or allowResetConsume change is needed. Provider toggles are independent.
 Options:
   --provider NAME        chatgpt (default in scripts), claude-code or cliproxy
   --account NAME         Skip the picker (required for CLIProxy scripts/JSON)
-  --before-expiry        Arm only: also spend before the eligible credit expires
+  --before-expiry        Arm only: also spend before expiry (Claude always does)
   --expiry-lead DURATION With --before-expiry (default 20m, maximum 24h)
   --now                  ChatGPT arm: run a fresh spend check immediately
   --config PATH          YAML config file

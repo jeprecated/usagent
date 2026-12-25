@@ -17,7 +17,7 @@ func (a *App) ResetChoices(ctx context.Context) ([]model.ResetChoice, error) {
 		choices = append(choices, model.ResetChoice{Provider: "chatgpt", Label: "ChatGPT (direct)", Status: a.ChatGPTResetOnceStatus().Status})
 	}
 	if a.claudeProvider() != nil {
-		choices = append(choices, model.ResetChoice{Provider: "claude-code", Label: "Claude (direct)", Status: a.ClaudeResetOnceStatus().Status})
+		choices = append(choices, model.ResetChoice{Provider: "claude-code", Label: "Claude (direct)", Status: a.ClaudeResetOnceStatus().Status, ExpiryLeadMs: model.DefaultExpiryLeadMs})
 	}
 	snap := a.Store.Snapshot(time.Now(), []model.Provider{{ID: "chatgpt"}, {ID: "claude-code"}, {ID: cliproxy.ProviderID}})
 	for i := range choices {
@@ -33,7 +33,7 @@ func (a *App) ResetChoices(ctx context.Context) ([]model.ResetChoice, error) {
 				}
 			case "chatgpt-rate-limit-reset-credits", "claude-code-rate-limit-reset-credits":
 				n := int(item.Remaining)
-				c.Resets = &n
+				c.Resets, c.ResetExpiresAt = &n, item.ExpiresAt
 			}
 		}
 	}

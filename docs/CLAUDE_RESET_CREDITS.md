@@ -158,7 +158,7 @@ After a successful consume, `usagent` refreshes the Claude provider so `/v1/usag
 
 ## One-shot automatic redemption
 
-By default, `reset-once` authorizes the running daemon to spend **at most one** banked reset when a fresh account-wide weekly window shows zero remaining quota. It does not fire on the 5h/session window or Fable-scoped weekly windows.
+`reset-once` authorizes the running daemon to spend **at most one** banked reset, at zero remaining quota in a fresh account-wide weekly window or in the last 20 minutes before the reset expires, whichever comes first. A reset refills the week without moving its refill date, so using one is never worse than letting it expire. The 5h/session window and Fable-scoped weekly windows never trigger it.
 
 ```sh
 usagent reset-once arm --provider claude-code
@@ -166,7 +166,7 @@ usagent reset-once status --provider claude-code
 usagent reset-once cancel --provider claude-code
 ```
 
-For [zero remaining or imminent credit expiry](../README.md#spend-before-a-reset-credit-expires), arm with `usagent reset-once arm --provider claude-code --before-expiry`. The daemon checks on its normal refreshes, usually every 15 minutes. The default 20-minute lead uses the grant's `ends_at`. Change it with `--expiry-lead 30m`. The loopback arm body accepts `expiryLeadMs` in milliseconds.
+The daemon checks on its normal refreshes, usually every 15 minutes. The lead counts back from the grant's `ends_at`. Change it with `--before-expiry --expiry-lead 30m`, or with `expiryLeadMs` in the loopback arm body. An arm saved before expiry was the default stays zero-only until you run `arm` again. See [Spend before a reset credit expires](../README.md#spend-before-a-reset-credit-expires).
 
 Only usable, unpaused weekly grants with resets left can be spent. Grants with `use_requires_limit: true` wait for zero remaining weekly quota. An earlier restricted grant cannot trigger a different grant early. Both direct Claude and CLIProxy recheck the selected grant and its expiry against fresh usage before sending a claim.
 

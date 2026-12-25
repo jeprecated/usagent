@@ -22,6 +22,7 @@ func (f *resetProxy) pick(keys string, args ...string) (string, error) {
 func TestResetAccountPicker(t *testing.T) {
 	f := newResetProxy(t)
 	refreshProxy(f.daemon)
+	claudeExpires := time.Date(2099, 12, 1, 0, 0, 0, 0, time.UTC).Local().Format("Jan _2 15:04")
 	for _, tc := range []struct {
 		action, keys, want string
 	}{
@@ -34,7 +35,7 @@ func TestResetAccountPicker(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, text := range []string{"Codex OJ", "Codex OSD", "31%", "Claude Claude & Co", "WEEK LEFT", "RESETS", tc.want} {
+		for _, text := range []string{"Codex OJ", "Codex OSD", "31%", "Claude Claude & Co", "WEEK LEFT", "RESETS", "EXPIRES", claudeExpires, tc.want} {
 			if !strings.Contains(out, text) {
 				t.Fatalf("missing %q in %q", text, out)
 			}
@@ -107,6 +108,26 @@ func TestResetPickerNoninteractive(t *testing.T) {
 		}
 		if err := runResetOnce(context.Background(), args, strings.NewReader("\r"), tty, io.Discard, io.Discard); err == nil || !strings.Contains(err.Error(), "--account") {
 			t.Fatalf("missing account accepted: %v", err)
+		}
+	}
+}
+
+func TestResetPickerSaysWhatArmingCovers(t *testing.T) {
+	const both, zeroOnly = "0% left or shortly before it expires, now if already due.", "0% left, now if already due. --before-expiry adds expiry."
+	f := newResetProxy(t)
+	refreshProxy(f.daemon)
+	for _, tc := range []struct {
+		keys, want, reject string
+		args               []string
+	}{
+		{"q", both, zeroOnly, []string{"arm"}}, // Claude sorts first.
+		{"jq", zeroOnly, "", []string{"arm"}},
+		{"jq", both, zeroOnly, []string{"arm", "--before-expiry"}},
+		{"jq", "Enter select", "Uses one reset", []string{"status"}},
+	} {
+		out, err := f.pick(tc.keys, tc.args...)
+		if err != nil || !strings.Contains(out, tc.want) || tc.reject != "" && strings.Contains(out, tc.reject) {
+			t.Errorf("%q %v: %q %v", tc.keys, tc.args, out, err)
 		}
 	}
 }

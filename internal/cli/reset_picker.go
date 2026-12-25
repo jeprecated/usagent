@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -183,8 +184,8 @@ func renderResetPicker(rows []model.ResetChoice, action string, selected, width,
 	}
 	title := map[string]string{"arm": "Arm one reset", "cancel": "Cancel reset", "status": "Reset status"}[action]
 	line(fmt.Sprintf("  %s   ·   %d/%d", title, selected+1, len(rows)), ansiBold+ansiCyan)
-	compact := width < 48
-	cols := min(42, width-37)
+	compact := width < 62
+	cols := min(42, width-51)
 	if compact {
 		cols = max(8, width-15)
 	}
@@ -193,7 +194,7 @@ func renderResetPicker(rows []model.ResetChoice, action string, selected, width,
 		longest = max(longest, utf8.RuneCountInString(row.Label))
 	}
 	cols = min(cols, longest)
-	rowText := func(marker, name, weekly, credits, status string) string {
+	rowText := func(marker, name, weekly, credits, expires, status string) string {
 		if r := []rune(name); len(r) > cols {
 			// Keep the suffix that distinguishes colliding masked names.
 			name = string(r[:cols-6]) + "…" + string(r[len(r)-5:])
@@ -201,34 +202,48 @@ func renderResetPicker(rows []model.ResetChoice, action string, selected, width,
 		if compact {
 			return fmt.Sprintf(" %s %-*s  %s", marker, cols, name, status)
 		}
-		return fmt.Sprintf("  %s %-*s  %9s  %6s  %s", marker, cols, name, weekly, credits, status)
+		return fmt.Sprintf("  %s %-*s  %9s  %6s  %-12s  %s", marker, cols, name, weekly, credits, expires, status)
 	}
 	if height >= 10 {
 		line("", "")
 	}
-	line(rowText(" ", "ACCOUNT", "WEEK LEFT", "RESETS", "STATUS"), ansiDim)
+	line(rowText(" ", "ACCOUNT", "WEEK LEFT", "RESETS", "EXPIRES", "STATUS"), ansiDim)
 	count := min(len(rows), max(1, height-7))
 	start := min(max(0, selected-count/2), len(rows)-count)
 	for i := start; i < start+count; i++ {
 		r := rows[i]
-		weekly, credits := "—", "—"
+		weekly, credits, expires := "—", "—", "—"
 		if r.WeeklyRemaining != nil {
 			weekly = fmt.Sprintf("%g%%", *r.WeeklyRemaining)
 		}
 		if r.Resets != nil {
 			credits = fmt.Sprint(*r.Resets)
 		}
+		if r.ResetExpiresAt != nil {
+			expires = time.UnixMilli(*r.ResetExpiresAt).Format("Jan _2 15:04")
+		}
 		marker, style := " ", ""
 		if i == selected {
 			marker, style = "›", ansiBold+ansiCyan
 		}
-		line(rowText(marker, r.Label, weekly, credits, r.Status), style)
+		line(rowText(marker, r.Label, weekly, credits, expires, r.Status), style)
 	}
 	if height >= 10 {
 		line("", "")
 	}
-	if action == "arm" && rows[selected].Provider == "cliproxy" {
-		line("  At 0% left, Enter uses one reset now.", ansiYellow)
+	if action == "arm" {
+		hint := "  Uses one reset at 0% left"
+		if rows[selected].ExpiryLeadMs > 0 {
+			hint += " or shortly before it expires"
+		}
+		if rows[selected].Provider == "cliproxy" {
+			hint += ", now if already due"
+		}
+		hint += "."
+		if rows[selected].ExpiryLeadMs == 0 {
+			hint += " --before-expiry adds expiry."
+		}
+		line(hint, ansiYellow)
 	}
 	line("  ↑/↓ or j/k   Enter select   Esc/q quit", ansiDim)
 	return screen.String()

@@ -40,7 +40,7 @@ func runResetOnce(ctx context.Context, args []string, stdin io.Reader, interacti
 	var acknowledge, nowRequested, beforeExpiry, leadSet bool
 	var lead time.Duration
 	fs.BoolVar(&beforeExpiry, "before-expiry", false, "also spend just before an eligible reset expires")
-	fs.DurationVar(&lead, "expiry-lead", 20*time.Minute, "time before credit expiry")
+	fs.DurationVar(&lead, "expiry-lead", time.Duration(model.DefaultExpiryLeadMs)*time.Millisecond, "time before credit expiry")
 	fs.StringVar(&opts.ConfigPath, "config", opts.ConfigPath, "YAML config file")
 	fs.StringVar(&opts.DaemonURL, "daemon-url", "", "local daemon origin")
 	fs.StringVar(&opts.Host, "host", "", "local daemon host")
@@ -134,6 +134,11 @@ func runResetOnce(ctx context.Context, args []string, stdin io.Reader, interacti
 		done()
 		if err != nil {
 			return err
+		}
+		if beforeExpiry {
+			for i := range choices {
+				choices[i].ExpiryLeadMs = lead.Milliseconds()
+			}
 		}
 		choice, ok, err := pickResetAccount(ctx, stdin, stdout, action, choices)
 		if err != nil {

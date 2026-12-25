@@ -31,6 +31,22 @@ func armResetOnce(s model.ResetOnceState, account string, now time.Time, leadMs 
 	return s, nil
 }
 
+// armClaudeReset always covers expiry. A Claude reset refills the week without
+// moving its refill date, so using one is never worse than letting it expire.
+// Arming without a lead keeps an earlier one and upgrades a zero-only arm.
+func armClaudeReset(s model.ResetOnceState, account string, now time.Time, leadMs int64) (model.ResetOnceState, error) {
+	if s.Status == "armed" && s.ExpiryLeadMs == 0 {
+		s.Status = "off"
+	}
+	if leadMs == 0 {
+		leadMs = model.DefaultExpiryLeadMs
+		if s.Status == "armed" {
+			leadMs = s.ExpiryLeadMs
+		}
+	}
+	return armResetOnce(s, account, now, leadMs)
+}
+
 func expiryMessage(leadMs int64) string {
 	lead := time.Duration(leadMs) * time.Millisecond
 	label := lead.String()

@@ -388,6 +388,43 @@ func TestCLIProxyBeforeExpiry(t *testing.T) {
 	}
 }
 
+// A Claude arm saved before expiry was the default only spends at zero. With
+// quota left and the credit about to expire, a plain arm must still save it.
+func TestCLIProxyPlainClaudeArmCoversExpiry(t *testing.T) {
+	f := newResetProxy(t)
+	f.claudeExpiry.Store("2099-06-25T07:59:00Z")
+	f.want("arm", "Claude & Co", "armed")
+	f.want("arm", "OSD", "armed")
+
+	path := f.cfg.Server.StatePath + ".cliproxy-reset-once.json"
+	var saved map[string]map[string]map[string]any
+	data, err := os.ReadFile(path)
+	if err != nil || json.Unmarshal(data, &saved) != nil || saved["idx-3"]["state"]["expiryLeadMs"] == nil || saved["idx-2"]["state"]["expiryLeadMs"] != nil {
+		t.Fatalf("want expiry covered for Claude only: %s %v", data, err)
+	}
+	for _, key := range []string{"expiryLeadMs", "expiryTriggerAt", "creditExpiresAt"} {
+		delete(saved["idx-3"]["state"], key)
+	}
+	data, _ = json.Marshal(saved)
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	soon := time.Now().Add(10 * time.Minute).UTC().Format(time.RFC3339)
+	f.claudeExpiry.Store(soon)
+	f.codexExpiry.Store(soon)
+	refreshProxy(f.daemon)
+	f.want("status", "Claude & Co", "armed")
+	if f.claudePosts.Load() != 0 {
+		t.Fatal("broadened a saved zero-only arm without being asked")
+	}
+	f.want("arm", "Claude & Co", "consumed")
+	f.want("arm", "OSD", "armed")
+	if f.claudePosts.Load() != 1 || f.osdPosts.Load() != 0 {
+		t.Fatalf("spends: Claude %d, Codex %d", f.claudePosts.Load(), f.osdPosts.Load())
+	}
+}
+
 func TestCLIProxyBeforeExpiryImmediateAndUnknown(t *testing.T) {
 	f := newResetProxy(t)
 	soon := time.Now().Add(10 * time.Minute).UTC().Format(time.RFC3339)

@@ -666,6 +666,18 @@ func TestResetCheckUsesCreditExpiryOnlyAsPollHint(t *testing.T) {
 	if !target.NeedsCheck(items, timing, now) {
 		t.Fatal("missed earlier inventory")
 	}
+	noCredit := model.ResetTiming{ExpiryLeadMs: 1200000}
+	items[1].ExpiresAt = nil
+	if target.NeedsCheck(items, noCredit, due) {
+		t.Fatal("kept checking an account with no credit to expire")
+	}
+	if !target.NeedsCheck(items, timing, now) {
+		t.Fatal("missed a credit that disappeared")
+	}
+	items[1].Remaining = 1
+	if !target.NeedsCheck(items, noCredit, now) {
+		t.Fatal("ignored a credit without a known expiry")
+	}
 	items[0].State = "stale"
 	if target.NeedsCheck(items, timing, due) {
 		t.Fatal("used stale account data")

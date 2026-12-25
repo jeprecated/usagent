@@ -78,7 +78,10 @@ type QuotaItem struct {
 	Error                *ItemError `json:"error,omitempty"`
 }
 
-const MaxExpiryLeadMs = int64(24 * time.Hour / time.Millisecond)
+const (
+	DefaultExpiryLeadMs = int64(20 * time.Minute / time.Millisecond)
+	MaxExpiryLeadMs     = int64(24 * time.Hour / time.Millisecond)
+)
 
 type ResetOnceRequest struct {
 	Confirm            string `json:"confirm"`
@@ -125,6 +128,8 @@ type ResetChoice struct {
 	Status          string   `json:"status"`
 	WeeklyRemaining *float64 `json:"weeklyRemaining,omitempty"`
 	Resets          *int     `json:"resets,omitempty"`
+	ResetExpiresAt  *int64   `json:"resetExpiresAt,omitempty"`
+	ExpiryLeadMs    int64    `json:"expiryLeadMs,omitempty"` // lead of a plain arm, absent for zero remaining only
 	SavedOnly       bool     `json:"savedOnly,omitempty"`
 }
 

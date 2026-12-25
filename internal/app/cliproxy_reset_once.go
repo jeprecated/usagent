@@ -177,7 +177,11 @@ func (a *App) armProxyReset(ctx context.Context, p *cliproxy.Provider, states pr
 	if r == nil {
 		r = &proxyReset{}
 	}
-	armed, err := armResetOnce(r.State, t.AccountID, a.resetNow(), leadMs)
+	arm := armResetOnce
+	if t.Kind == "claude" {
+		arm = armClaudeReset
+	}
+	armed, err := arm(r.State, t.AccountID, a.resetNow(), leadMs)
 	if err != nil {
 		return r.State, err
 	}
