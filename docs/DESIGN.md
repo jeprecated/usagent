@@ -221,6 +221,8 @@ that the shell honor the requested zero expiry. Noctalia's
 
 `GET /v1/providers` returns `{ "providers": [...] }` using the same provider objects.
 
+The `cliproxy` provider object also carries `modelRoutes` when CLIProxyAPI has model routes: `[{ "model": "gpt-6.3-astra", "fastMode": true }]`. `fastMode` is the default in effect (a runtime override from the panel wins over the configuration), not what a given client uses. The field is absent when there are no routes or they can't be read.
+
 `GET /v1/usage/analysis` is a cached-only helper endpoint over `api.App.Usage(time.Now())`. It never calls provider APIs; it derives per-item percent remaining, reset and time remaining, inferred fixed/rolling window duration and start when possible, elapsed/time-remaining ratios, average pace, pressure to exhaust remaining quota by reset, projected exhaustion, confidence, and caveats.
 
 ## Storage

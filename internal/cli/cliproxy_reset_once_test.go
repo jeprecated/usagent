@@ -93,6 +93,9 @@ func (f *resetProxy) serve(w http.ResponseWriter, r *http.Request) {
 		]}`, account, second)
 		return
 	case "/v8/management/requests/api-call":
+	case "/v8/management/config/routing/model-routes":
+		w.WriteHeader(404) // no model routes configured
+		return
 	default:
 		f.t.Errorf("unexpected path %s", r.URL.Path)
 		w.WriteHeader(404)

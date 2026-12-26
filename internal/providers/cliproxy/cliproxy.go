@@ -157,7 +157,40 @@ func (p *Provider) Fetch(ctx context.Context, now time.Time) (providers.Result, 
 	if failed == len(accounts) {
 		return providers.Result{}, fmt.Errorf("all %d cliproxy accounts failed: %s", failed, items[0].Error.Message)
 	}
-	return providers.Result{Items: items}, nil
+	return providers.Result{Items: items, ModelRoutes: p.modelRoutes(ctx, key, now)}, nil
+}
+
+// modelRoutes reports each configured model route with the Fast mode in effect:
+// a runtime override from the panel wins over the configured value. Routes are
+// extra information, so a proxy without them (or without these endpoints) must
+// not fail the quota refresh; an unreadable half means unknown, not "off".
+func (p *Provider) modelRoutes(ctx context.Context, key string, now time.Time) []model.ModelRoute {
+	var configured []struct {
+		Name     string `json:"name"`
+		FastMode bool   `json:"fast-mode"`
+	}
+	if _, err := p.management(ctx, key, http.MethodGet, "/config/routing/model-routes", nil, &configured, now); err != nil || len(configured) == 0 {
+		return nil
+	}
+	var runtime struct {
+		Overrides map[string]bool `json:"overrides"` // keyed by lowercase route name
+	}
+	if _, err := p.management(ctx, key, http.MethodGet, "/routing/model-routes/fast-mode", nil, &runtime, now); err != nil {
+		return nil
+	}
+	routes := make([]model.ModelRoute, 0, len(configured))
+	for _, route := range configured {
+		name := strings.TrimSpace(route.Name)
+		if name == "" {
+			continue
+		}
+		fast := route.FastMode
+		if override, ok := runtime.Overrides[strings.ToLower(name)]; ok {
+			fast = override
+		}
+		routes = append(routes, model.ModelRoute{Model: name, FastMode: fast})
+	}
+	return routes
 }
 
 func (p *Provider) fetchAccount(ctx context.Context, key string, a account, now time.Time) ([]model.QuotaItem, error) {

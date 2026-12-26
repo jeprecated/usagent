@@ -1,13 +1,16 @@
 package cache
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/jeprecated/usagent/internal/model"
+	"github.com/jeprecated/usagent/internal/providers"
 )
 
 func TestStoreSaveLoadAtomicSnapshot(t *testing.T) {
@@ -152,5 +155,41 @@ func TestStorePreservesAndClonesSubscriptionMetadata(t *testing.T) {
 		diskItem.SubscriptionRenewsAt == nil || *diskItem.SubscriptionRenewsAt != renews ||
 		diskItem.EffectiveDeadline == nil || *diskItem.EffectiveDeadline != deadline {
 		t.Fatalf("disk reload lost subscription metadata: %+v", diskItem)
+	}
+}
+
+type routedProvider struct{}
+
+func (routedProvider) ID() string    { return "cliproxy" }
+func (routedProvider) Label() string { return "CLIProxy" }
+func (routedProvider) Fetch(context.Context, time.Time) (providers.Result, error) {
+	return providers.Result{}, nil
+}
+
+func TestModelRoutesReachOverviewAndSurviveReload(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "snapshot.json")
+	store := NewStore(path)
+	now := time.UnixMilli(1000)
+	want := []model.ModelRoute{{Model: "gpt-6.3-astra", FastMode: true}}
+	result := providers.Result{Items: []model.QuotaItem{{ID: "x", Provider: "cliproxy"}}, ModelRoutes: want}
+	if err := ApplyFetch(store, routedProvider{}, result, nil, now, 1000, 2000); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Save(); err != nil {
+		t.Fatal(err)
+	}
+	loaded := NewStore(path)
+	if err := loaded.Load(); err != nil {
+		t.Fatal(err)
+	}
+	usage := loaded.Overview(now, []model.Provider{{ID: "cliproxy"}})
+	if got := usage.Providers[0].ModelRoutes; !slices.Equal(got, want) {
+		t.Fatalf("routes = %+v", got)
+	}
+	// A refresh that no longer reports routes clears them.
+	result.ModelRoutes = nil
+	_ = ApplyFetch(loaded, routedProvider{}, result, nil, now, 1000, 2000)
+	if got := loaded.Overview(now, []model.Provider{{ID: "cliproxy"}}).Providers[0].ModelRoutes; got != nil {
+		t.Fatalf("stale routes = %+v", got)
 	}
 }

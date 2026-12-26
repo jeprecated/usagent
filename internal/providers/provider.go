@@ -8,8 +8,10 @@ import (
 )
 
 type Result struct {
-	Items      []model.QuotaItem
-	RetryAfter time.Duration
+	Items []model.QuotaItem
+	// ModelRoutes is set by proxy providers; nil means none or unknown.
+	ModelRoutes []model.ModelRoute
+	RetryAfter  time.Duration
 }
 
 type Provider interface {

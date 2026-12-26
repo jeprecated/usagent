@@ -18,7 +18,15 @@ type Provider struct {
 	Tier          string        `json:"tier,omitempty"`
 	Tags          []string      `json:"tags,omitempty"`
 	LastUpdatedAt *int64        `json:"lastUpdatedAt,omitempty"`
+	ModelRoutes   []ModelRoute  `json:"modelRoutes,omitempty"`
 	Error         *ItemError    `json:"error,omitempty"`
+}
+
+// ModelRoute is a proxy's default for requests that name Model. FastMode is the
+// setting in effect; a client that picks its own speed is not affected by it.
+type ModelRoute struct {
+	Model    string `json:"model"`
+	FastMode bool   `json:"fastMode"`
 }
 
 type Window struct {

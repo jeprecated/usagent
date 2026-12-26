@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -15,7 +16,11 @@ import (
 	"github.com/jeprecated/usagent/internal/model"
 )
 
-const testKey = "management-secret"
+const (
+	testKey      = "management-secret"
+	routesPath   = "/v8/management/config/routing/model-routes"
+	fastModePath = "/v8/management/routing/model-routes/fast-mode"
+)
 
 type apiCall struct {
 	AuthIndex string            `json:"auth_index"`
@@ -32,8 +37,10 @@ type fakeProxy struct {
 	files    []map[string]any
 	upstream map[string]func(apiCall) (int, string)
 	download map[string]string
-	mu       sync.Mutex
-	calls    []apiCall
+	// config path suffix -> JSON body; a missing path answers 404.
+	routing map[string]string
+	mu      sync.Mutex
+	calls   []apiCall
 }
 
 func (f *fakeProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -46,6 +53,13 @@ func (f *fakeProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"files": f.files})
 	case r.Method == http.MethodGet && r.URL.Path == "/v8/management/credentials/download":
 		body, ok := f.download[r.URL.Query().Get("name")]
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_, _ = w.Write([]byte(body))
+	case r.Method == http.MethodGet && (r.URL.Path == routesPath || r.URL.Path == fastModePath):
+		body, ok := f.routing[r.URL.Path]
 		if !ok {
 			w.WriteHeader(http.StatusNotFound)
 			return
@@ -302,6 +316,36 @@ func TestFetchFailsWhenEveryAccountFails(t *testing.T) {
 	_, err := newProvider(t, proxy).Fetch(context.Background(), time.Now())
 	if err == nil || !strings.Contains(err.Error(), "codex usage returned HTTP 503") {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestFetchReportsEffectiveFastModePerRoute(t *testing.T) {
+	const configured = `[{"name":"GPT-6.3-Astra","fast-mode":true},{"name":"gpt-6.1-sol","fast-mode":true},{"name":"plain","credentials":["x1"]}]`
+	for _, tc := range []struct {
+		name    string
+		routing map[string]string
+		want    []model.ModelRoute
+	}{
+		{"configured", map[string]string{routesPath: configured, fastModePath: `{"overrides":{}}`},
+			[]model.ModelRoute{{Model: "GPT-6.3-Astra", FastMode: true}, {Model: "gpt-6.1-sol", FastMode: true}, {Model: "plain"}}},
+		{"runtime override wins", map[string]string{routesPath: configured, fastModePath: `{"overrides":{"gpt-6.3-astra":false,"plain":true,"unrouted":true}}`},
+			[]model.ModelRoute{{Model: "GPT-6.3-Astra"}, {Model: "gpt-6.1-sol", FastMode: true}, {Model: "plain", FastMode: true}}},
+		{"overrides unreadable", map[string]string{routesPath: configured}, nil},
+		{"no routes", nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proxy := &fakeProxy{t: t, routing: tc.routing,
+				files:    []map[string]any{{"auth_index": "x1", "name": "codex.json", "provider": "codex"}},
+				upstream: map[string]func(apiCall) (int, string){"https://chatgpt.com/": fixed(200, `{"rate_limit":{"primary_window":{"used_percent":10,"limit_window_seconds":604800}}}`)},
+			}
+			result, err := newProvider(t, proxy).Fetch(context.Background(), time.Now())
+			if err != nil || len(result.Items) == 0 {
+				t.Fatalf("quota must survive: items=%d err=%v", len(result.Items), err)
+			}
+			if !slices.Equal(result.ModelRoutes, tc.want) {
+				t.Fatalf("routes = %+v, want %+v", result.ModelRoutes, tc.want)
+			}
+		})
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -13,15 +14,16 @@ import (
 )
 
 type ProviderSnapshot struct {
-	ID                  string            `json:"id"`
-	Label               string            `json:"label"`
-	Source              string            `json:"source"`
-	Items               []model.QuotaItem `json:"items"`
-	NextRefreshAt       int64             `json:"nextRefreshAt"`
-	StaleAt             int64             `json:"staleAt"`
-	LastUpdatedAt       int64             `json:"lastUpdatedAt"`
-	ConsecutiveFailures int               `json:"consecutiveFailures,omitempty"`
-	LastError           *model.ItemError  `json:"lastError,omitempty"`
+	ID                  string             `json:"id"`
+	Label               string             `json:"label"`
+	Source              string             `json:"source"`
+	Items               []model.QuotaItem  `json:"items"`
+	ModelRoutes         []model.ModelRoute `json:"modelRoutes,omitempty"`
+	NextRefreshAt       int64              `json:"nextRefreshAt"`
+	StaleAt             int64              `json:"staleAt"`
+	LastUpdatedAt       int64              `json:"lastUpdatedAt"`
+	ConsecutiveFailures int                `json:"consecutiveFailures,omitempty"`
+	LastError           *model.ItemError   `json:"lastError,omitempty"`
 }
 
 type Snapshot struct {
@@ -98,10 +100,14 @@ func (s *Store) Save() error {
 }
 
 func (s *Store) UpsertSuccess(id, label string, items []model.QuotaItem, now time.Time, refreshMs, staleMs int64) {
+	s.upsertResult(id, label, providers.Result{Items: items}, now, refreshMs, staleMs)
+}
+
+func (s *Store) upsertResult(id, label string, result providers.Result, now time.Time, refreshMs, staleMs int64) {
 	nowMs := now.UnixMilli()
 	next := nowMs + refreshMs
 	stale := nowMs + staleMs
-	copied := cloneItems(items)
+	copied := cloneItems(result.Items)
 	for i := range copied {
 		copied[i].State = stateOr(copied[i].State, "fresh")
 		copied[i].Severity = severityOr(copied[i].Severity, "ok")
@@ -116,7 +122,7 @@ func (s *Store) UpsertSuccess(id, label string, items []model.QuotaItem, now tim
 	}
 	s.snap.SchemaVersion = 2
 	s.snap.UpdatedAt = nowMs
-	s.snap.Providers[id] = ProviderSnapshot{ID: id, Label: label, Source: "pull", Items: copied, NextRefreshAt: next, StaleAt: stale, LastUpdatedAt: nowMs}
+	s.snap.Providers[id] = ProviderSnapshot{ID: id, Label: label, Source: "pull", Items: copied, ModelRoutes: slices.Clone(result.ModelRoutes), NextRefreshAt: next, StaleAt: stale, LastUpdatedAt: nowMs}
 }
 
 func (s *Store) MarkFailure(id, label string, now time.Time, retryAfter time.Duration, err error, refreshMs int64) {
@@ -237,7 +243,7 @@ func (s *Store) Overview(now time.Time, providerOrder []model.Provider) model.Us
 			v := ps.LastUpdatedAt
 			last = &v
 		}
-		providersOut = append(providersOut, model.Provider{ID: base.ID, Label: base.Label, State: state, Source: base.Source, Tier: base.Tier, Tags: cloneStrings(base.Tags), LastUpdatedAt: last, Error: ps.LastError})
+		providersOut = append(providersOut, model.Provider{ID: base.ID, Label: base.Label, State: state, Source: base.Source, Tier: base.Tier, Tags: cloneStrings(base.Tags), LastUpdatedAt: last, ModelRoutes: slices.Clone(ps.ModelRoutes), Error: ps.LastError})
 		items = append(items, ps.Items...)
 	}
 	return model.Usage{SchemaVersion: 2, Service: "usagent", GeneratedAt: now.UnixMilli(), Stale: len(items) == 0, Providers: providersOut, QuotaItems: items}
@@ -248,7 +254,7 @@ func ApplyFetch(store *Store, p providers.Provider, result providers.Result, err
 		store.MarkFailure(p.ID(), p.Label(), now, result.RetryAfter, err, refreshMs)
 		return err
 	}
-	store.UpsertSuccess(p.ID(), p.Label(), result.Items, now, refreshMs, staleMs)
+	store.upsertResult(p.ID(), p.Label(), result, now, refreshMs, staleMs)
 	return nil
 }
 
